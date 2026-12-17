@@ -1,0 +1,39 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: hugo-ingress
+  namespace: blog
+  annotations:
+    nginx.ingress.kubernetes.io/backend-protocol: "HTTP"
+    nginx.ingress.kubernetes.io/enable-gzip: "true"
+    nginx.ingress.kubernetes.io/gzip-level: "6"
+    nginx.ingress.kubernetes.io/gzip-min-length: "256"
+    nginx.ingress.kubernetes.io/gzip-types: "application/javascript text/css application/json text/plain text/html"
+spec:
+  ingressClassName: nginx
+  rules:
+  - host: 999202.xyz
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: hugo
+            port:
+              number: 80
+  - host: www.999202.xyz
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: hugo
+            port:
+              number: 80
+  tls:
+  - hosts:
+    - 999202.xyz
+    - www.999202.xyz
+    secretName: wordpress-tls-secret

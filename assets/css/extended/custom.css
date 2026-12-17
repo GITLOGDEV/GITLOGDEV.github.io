@@ -1,0 +1,152 @@
+/* Clean multi-level dropdown navbar (no horizontal scrollbar) */
+.menu {
+    overflow: visible;
+    flex-wrap: wrap;
+    row-gap: 0.25rem;
+}
+
+.menu > li.menu-item {
+    position: relative;
+}
+
+.dropdown-caret {
+    font-size: 0.72em;
+    opacity: 0.75;
+    margin-left: 2px;
+}
+
+.sub-menu {
+    display: none;
+    position: absolute;
+    top: 100%;
+    left: 0;
+    min-width: 195px;
+    background: var(--entry);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 0.4rem 0;
+    list-style: none;
+    z-index: 100;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+    line-height: 1.5;
+}
+
+.menu > li.has-dropdown:hover > .sub-menu,
+.menu > li.has-dropdown:focus-within > .sub-menu {
+    display: block;
+}
+
+.sub-menu li a {
+    display: block;
+    padding: 0.42rem 0.95rem;
+    font-size: 14px;
+    color: var(--primary);
+    white-space: nowrap;
+}
+
+.sub-menu li a:hover,
+.sub-menu li a.active {
+    background: var(--tertiary);
+}
+
+/* AWS hierarchical service tree (/aws/) */
+.aws-tree {
+    display: flex;
+    flex-direction: column;
+    gap: 1.25rem;
+    margin-top: 1rem;
+}
+
+.aws-service-node {
+    background: var(--entry);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 1.15rem 1.35rem;
+}
+
+.aws-service-header {
+    margin-bottom: 0.75rem;
+}
+
+.aws-service-title {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+    font-size: 1.25rem;
+    margin: 0;
+}
+
+.aws-service-title a {
+    color: var(--primary);
+    text-decoration: none;
+}
+
+.aws-service-title a:hover {
+    text-decoration: underline;
+}
+
+.aws-service-count {
+    font-size: 0.78rem;
+    font-weight: 600;
+    padding: 0.1rem 0.55rem;
+    border-radius: 999px;
+    background: var(--tertiary);
+    color: var(--secondary);
+}
+
+.aws-service-desc {
+    margin: 0.3rem 0 0;
+    font-size: 0.9rem;
+    color: var(--secondary);
+}
+
+.aws-article-tree {
+    list-style: none;
+    margin: 0.6rem 0 0 0.35rem;
+    padding: 0 0 0 1.15rem;
+    border-left: 2px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+}
+
+.aws-article-item {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 0.15rem;
+}
+
+.aws-article-item::before {
+    content: "";
+    position: absolute;
+    left: -1.15rem;
+    top: 0.65rem;
+    width: 0.75rem;
+    border-top: 2px solid var(--border);
+}
+
+.aws-article-link {
+    font-size: 1rem;
+    font-weight: 500;
+    color: var(--primary);
+    line-height: 1.4;
+}
+
+.aws-article-link:hover {
+    text-decoration: underline;
+}
+
+.aws-article-meta {
+    font-size: 0.8rem;
+    color: var(--secondary);
+}
+
+.aws-empty-note {
+    margin: 0.4rem 0 0 0.35rem;
+    padding-left: 1.15rem;
+    border-left: 2px dashed var(--border);
+    font-size: 0.88rem;
+    color: var(--secondary);
+    font-style: italic;
+}

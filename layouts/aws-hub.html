@@ -1,0 +1,50 @@
+{{- define "main" }}
+
+<header class="page-header">
+  {{- partial "breadcrumbs.html" . }}
+  <h1>{{ .Title }}</h1>
+  {{- if .Description }}
+  <div class="post-description">
+    {{ .Description | markdownify }}
+  </div>
+  {{- end }}
+</header>
+
+{{- if .Content }}
+<div class="post-content md-content">
+  {{ .Content }}
+</div>
+{{- end }}
+
+<div class="aws-tree">
+  {{- range .Sections.ByWeight }}
+  <section class="aws-service-node">
+    <div class="aws-service-header">
+      <h2 class="aws-service-title">
+        <a href="{{ .RelPermalink }}">{{ .Title }}</a>
+        <span class="aws-service-count">{{ len .RegularPages }}</span>
+      </h2>
+      {{- if .Description }}
+      <p class="aws-service-desc">{{ .Description }}</p>
+      {{- end }}
+    </div>
+
+    {{- if gt (len .RegularPages) 0 }}
+    <ul class="aws-article-tree">
+      {{- range .RegularPages.ByDate.Reverse }}
+      <li class="aws-article-item">
+        <a class="aws-article-link" href="{{ .RelPermalink }}">{{ .Title }}</a>
+        <span class="aws-article-meta">
+          {{ .Date.Format "2006-01-02" }} &middot; {{ .ReadingTime }} min read
+        </span>
+      </li>
+      {{- end }}
+    </ul>
+    {{- else }}
+    <p class="aws-empty-note">No articles yet &mdash; section ready</p>
+    {{- end }}
+  </section>
+  {{- end }}
+</div>
+
+{{- end }}

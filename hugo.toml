@@ -1,0 +1,169 @@
+baseURL = 'https://999202.xyz/'
+title = 'DevOps Journal'
+theme = 'PaperMod'
+copyright = '&copy; 2026 DevOps Journal &middot; All Rights Reserved'
+
+# Allow future-dated and expired posts so nothing is hidden
+buildFuture = true
+buildDrafts = false
+
+[pagination]
+  pagerSize = 5
+
+[markup]
+  [markup.goldmark]
+    [markup.goldmark.renderer]
+      unsafe = true
+
+[params]
+  env = 'production'
+  title = 'DevOps Journal'
+  description = 'Cloud Native, Linux Systems & Infrastructure Architecture'
+  mainSections = ['aws', 'posts']
+  keywords = ['DevOps', 'Kubernetes', 'Terraform', 'Docker', 'ArgoCD', 'GitHub Actions', 'AWS', 'Linux', 'C', 'CI/CD']
+  author = 'DevOps Engineer'
+  defaultTheme = 'dark'
+  disableThemeToggle = false
+  ShowReadingTime = true
+  ShowShareButtons = false
+  ShowPostNavLinks = true
+  ShowBreadCrumbs = true
+  ShowCodeCopyButtons = true
+  ShowWordCount = true
+  ShowRssButtonInSectionTermList = false
+  UseHugoToc = true
+  disableSpecial1stPost = false
+  disableScrollToTop = false
+  comments = false
+
+  [params.homeInfoParams]
+    Title = "DevOps Journal"
+    Content = "Notes and engineering deep-dives on **Kubernetes**, **Terraform**, **Docker**, **GitOps (ArgoCD)**, **CI/CD (GitHub Actions)**, **AWS Cloud**, **Linux Systems**, and **C Systems Programming**."
+
+  [[params.socialIcons]]
+    name = "github"
+    url = "https://github.com/GITLOGDEV"
+  [[params.socialIcons]]
+    name = "rss"
+    url = "/index.xml"
+
+[menu]
+  [[menu.main]]
+    name = "Blog"
+    url = "/posts/"
+    pageRef = "posts"
+    weight = 5
+
+  [[menu.main]]
+    identifier = "aws"
+    name = "AWS"
+    url = "/aws/"
+    pageRef = "aws"
+    weight = 10
+  [[menu.main]]
+    parent = "aws"
+    name = "IAM"
+    url = "/aws/iam/"
+    weight = 11
+  [[menu.main]]
+    parent = "aws"
+    name = "EC2"
+    url = "/aws/ec2/"
+    weight = 12
+  [[menu.main]]
+    parent = "aws"
+    name = "VPC"
+    url = "/aws/vpc/"
+    weight = 13
+  [[menu.main]]
+    parent = "aws"
+    name = "EKS"
+    url = "/aws/eks/"
+    weight = 14
+  [[menu.main]]
+    parent = "aws"
+    name = "RDS"
+    url = "/aws/rds/"
+    weight = 15
+  [[menu.main]]
+    parent = "aws"
+    name = "Route 53"
+    url = "/aws/route53/"
+    weight = 16
+  [[menu.main]]
+    parent = "aws"
+    name = "CloudFront & WAF"
+    url = "/aws/cloudfront/"
+    weight = 17
+  [[menu.main]]
+    parent = "aws"
+    name = "Architecture"
+    url = "/aws/architecture/"
+    weight = 18
+
+  [[menu.main]]
+    identifier = "topics"
+    name = "Topics"
+    url = "/tags/"
+    pageRef = "tags"
+    weight = 20
+  [[menu.main]]
+    parent = "topics"
+    name = "Kubernetes"
+    url = "/tags/kubernetes/"
+    weight = 21
+  [[menu.main]]
+    parent = "topics"
+    name = "Terraform"
+    url = "/tags/terraform/"
+    weight = 22
+  [[menu.main]]
+    parent = "topics"
+    name = "Docker"
+    url = "/tags/docker/"
+    weight = 23
+  [[menu.main]]
+    parent = "topics"
+    name = "ArgoCD"
+    url = "/tags/argocd/"
+    weight = 24
+  [[menu.main]]
+    parent = "topics"
+    name = "GitHub Actions"
+    url = "/tags/github-actions/"
+    weight = 25
+  [[menu.main]]
+    parent = "topics"
+    name = "Linux"
+    url = "/tags/linux/"
+    weight = 26
+  [[menu.main]]
+    parent = "topics"
+    name = "C / Systems"
+    url = "/tags/c/"
+    weight = 27
+  [[menu.main]]
+    parent = "topics"
+    name = "DevOps"
+    url = "/tags/devops/"
+    weight = 28
+  [[menu.main]]
+    parent = "topics"
+    name = "All Tags"
+    url = "/tags/"
+    weight = 29
+
+  [[menu.main]]
+    name = "Archives"
+    url = "/archives/"
+    pageRef = "archives"
+    weight = 30
+  [[menu.main]]
+    name = "Search"
+    url = "/search/"
+    pageRef = "search"
+    weight = 40
+
+[outputs]
+  home = ["HTML", "RSS", "JSON"]
+
