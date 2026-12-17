@@ -172,27 +172,88 @@ Do not confuse a Console login session with STS temporary credentials—they ope
 
 ---
 
-## 5. Hands-On Lab: Verify AssumeRole & STS Credentials
+## 5. Hands-On Lab: Step-by-Step `AssumeRole` & STS Test
 
-You can reproduce this entire flow (creating a zero-permission user `dev-test`, trusting it from `AppBackendRole`, assuming the role, and proving the exported `ASIA...` environment variables work independently of `~/.aws/credentials`) using the companion lab files bundled with this post:
+Follow these commands in order to reproduce the exact flow (companion file: [trust-policy.json](./trust-policy.json) | [View on GitHub](https://github.com/GITLOGDEV/GITLOGDEV.github.io/blob/main/content/aws/iam/aws-iam-ep01-under-the-hood-roles-trust-policies-sts/trust-policy.json)):
 
-| File | Direct Download | View on GitHub |
-| :--- | :--- | :--- |
-| **Lab Script** | [lab-sts-test.sh](./lab-sts-test.sh) | [GitHub Source](https://github.com/GITLOGDEV/GITLOGDEV.github.io/blob/main/content/aws/iam/aws-iam-ep01-under-the-hood-roles-trust-policies-sts/lab-sts-test.sh) |
-| **Trust Policy** | [trust-policy.json](./trust-policy.json) | [GitHub Source](https://github.com/GITLOGDEV/GITLOGDEV.github.io/blob/main/content/aws/iam/aws-iam-ep01-under-the-hood-roles-trust-policies-sts/trust-policy.json) |
-| **Full Folder** | — | [Browse Bundle on GitHub](https://github.com/GITLOGDEV/GITLOGDEV.github.io/tree/main/content/aws/iam/aws-iam-ep01-under-the-hood-roles-trust-policies-sts) |
-
-### Key Verified Takeaways
-1. **Direct user call fails (`AccessDenied`):** `dev-test` has no identity policy allowing `s3:ListAllMyBuckets`, so `aws s3 ls --profile dev-test` is rejected immediately.
-2. **Same-account explicit user trust works:** Because `AppBackendRole`'s `AssumeRolePolicyDocument` explicitly trusts `arn:aws:iam::123456789012:user/dev-test`, `aws sts assume-role` returns short-lived `ASIA...` credentials.
-3. **Stateless STS env vars override `~/.aws/credentials`:** Once `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_SESSION_TOKEN` are exported, `aws sts get-caller-identity` resolves to `arn:aws:sts::123456789012:assumed-role/AppBackendRole/ep01-lab` and `aws s3 ls` succeeds — even if `~/.aws/credentials` is moved or deleted.
-
+### Step 1: Create a zero-permission IAM user & profile
 ```bash
-# Run the lab (requires admin credentials to create/delete test IAM resources)
-curl -sO https://999202.xyz/aws/iam/aws-iam-ep01-under-the-hood-roles-trust-policies-sts/lab-sts-test.sh
-chmod +x lab-sts-test.sh
-./lab-sts-test.sh
+aws iam create-user --user-name dev-test
+aws iam create-access-key --user-name dev-test
 
-# Always clean up temporary IAM users and access keys afterwards
-./lab-sts-test.sh --cleanup
+# Paste the AccessKeyId and SecretAccessKey from above
+aws configure --profile dev-test
+aws sts get-caller-identity --profile dev-test
+```
+
+### Step 2: Confirm `dev-test` cannot list S3 buckets
+```bash
+aws s3 ls --profile dev-test
+# Expected: AccessDenied (no identity-based policy allows s3:ListAllMyBuckets)
+```
+
+### Step 3: Create `AppBackendRole` trusting `dev-test` and attach S3 read-only
+```bash
+ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+
+cat > trust-policy.json <<EOF
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": "arn:aws:iam::${ACCOUNT_ID}:user/dev-test"
+      },
+      "Action": "sts:AssumeRole"
+    }
+  ]
+}
+EOF
+
+aws iam create-role \
+  --role-name AppBackendRole \
+  --assume-role-policy-document file://trust-policy.json
+
+aws iam attach-role-policy \
+  --role-name AppBackendRole \
+  --policy-arn arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess
+```
+
+### Step 4: Assume the role as `dev-test` and export the STS `ASIA...` keys
+```bash
+aws sts assume-role \
+  --role-arn arn:aws:iam::${ACCOUNT_ID}:role/AppBackendRole \
+  --role-session-name test \
+  --profile dev-test
+```
+
+Copy the three values returned under `Credentials` into your shell:
+```bash
+export AWS_ACCESS_KEY_ID="ASIA..."
+export AWS_SECRET_ACCESS_KEY="..."
+export AWS_SESSION_TOKEN="..."
+```
+
+### Step 5: Verify the assumed-role identity & S3 access
+```bash
+aws sts get-caller-identity
+# Arn: arn:aws:sts::<ACCOUNT_ID>:assumed-role/AppBackendRole/test
+
+aws s3 ls
+# Succeeds using the stateless STS env vars (even if ~/.aws/credentials is removed)
+```
+
+### Step 6: Clean up test resources
+```bash
+unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+
+aws iam detach-role-policy \
+  --role-name AppBackendRole \
+  --policy-arn arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess
+aws iam delete-role --role-name AppBackendRole
+
+# Replace <ACCESS_KEY_ID> with the key created in Step 1
+aws iam delete-access-key --user-name dev-test --access-key-id <ACCESS_KEY_ID>
+aws iam delete-user --user-name dev-test
 ```
