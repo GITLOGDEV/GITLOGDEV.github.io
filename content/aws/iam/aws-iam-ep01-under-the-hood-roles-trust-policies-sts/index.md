@@ -169,3 +169,30 @@ Do not confuse a Console login session with STS temporary credentials—they ope
 | **On the Wire** | Sent automatically in the browser `Cookie` header | `SecretAccessKey` is never transmitted; it computes the HMAC-SHA256 signature in the `Authorization` header alongside `X-Amz-Security-Token` |
 
 **Bottom line**: STS temporary keys are not a login session. They are short-lived signing passes for stateless HTTPS API calls.
+
+---
+
+## 5. Hands-On Lab: Verify AssumeRole & STS Credentials
+
+You can reproduce this entire flow (creating a zero-permission user `dev-test`, trusting it from `AppBackendRole`, assuming the role, and proving the exported `ASIA...` environment variables work independently of `~/.aws/credentials`) using the companion lab files bundled with this post:
+
+| File | Direct Download | View on GitHub |
+| :--- | :--- | :--- |
+| **Lab Script** | [lab-sts-test.sh](./lab-sts-test.sh) | [GitHub Source](https://github.com/GITLOGDEV/GITLOGDEV.github.io/blob/main/content/aws/iam/aws-iam-ep01-under-the-hood-roles-trust-policies-sts/lab-sts-test.sh) |
+| **Trust Policy** | [trust-policy.json](./trust-policy.json) | [GitHub Source](https://github.com/GITLOGDEV/GITLOGDEV.github.io/blob/main/content/aws/iam/aws-iam-ep01-under-the-hood-roles-trust-policies-sts/trust-policy.json) |
+| **Full Folder** | — | [Browse Bundle on GitHub](https://github.com/GITLOGDEV/GITLOGDEV.github.io/tree/main/content/aws/iam/aws-iam-ep01-under-the-hood-roles-trust-policies-sts) |
+
+### Key Verified Takeaways
+1. **Direct user call fails (`AccessDenied`):** `dev-test` has no identity policy allowing `s3:ListAllMyBuckets`, so `aws s3 ls --profile dev-test` is rejected immediately.
+2. **Same-account explicit user trust works:** Because `AppBackendRole`'s `AssumeRolePolicyDocument` explicitly trusts `arn:aws:iam::123456789012:user/dev-test`, `aws sts assume-role` returns short-lived `ASIA...` credentials.
+3. **Stateless STS env vars override `~/.aws/credentials`:** Once `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_SESSION_TOKEN` are exported, `aws sts get-caller-identity` resolves to `arn:aws:sts::123456789012:assumed-role/AppBackendRole/ep01-lab` and `aws s3 ls` succeeds — even if `~/.aws/credentials` is moved or deleted.
+
+```bash
+# Run the lab (requires admin credentials to create/delete test IAM resources)
+curl -sO https://999202.xyz/aws/iam/aws-iam-ep01-under-the-hood-roles-trust-policies-sts/lab-sts-test.sh
+chmod +x lab-sts-test.sh
+./lab-sts-test.sh
+
+# Always clean up temporary IAM users and access keys afterwards
+./lab-sts-test.sh --cleanup
+```
