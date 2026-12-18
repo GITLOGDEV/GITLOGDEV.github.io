@@ -15,7 +15,7 @@ summary: "A pragmatic engineering breakdown of how AWS IAM works under the hood:
 * [AWS General Reference: Signing AWS API requests (SigV4)](https://docs.aws.amazon.com/IAM/latest/UserGuide/signing-elements.html)
 * [AWS IAM User Guide: Temporary security credentials in IAM (STS)](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_credentials_temp.html)
 * [Amazon EC2 User Guide: Retrieve instance metadata (IMDSv2)](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-instance-metadata-service.html)
-* Deep Dive Companion: [AWS IAM AssumeRole Deep Dive: :root vs. :user/name](/aws/iam/aws-iam-assume-role-root-vs-user-deep-dive/)
+* **Next Episode:** [AWS IAM EP02 | AssumeRole Deep Dive: :root vs. :user/name, IAM Groups, and Session Revocation](/aws/iam/aws-iam-ep02-assume-role-root-vs-user-deep-dive/)
 
 ---
 
