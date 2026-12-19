@@ -2,13 +2,13 @@
 title: "AWS IAM EP02 | AssumeRole Deep Dive: :root vs. :user/name, IAM Groups, and Session Revocation"
 date: 2026-12-18T03:00:00Z
 categories: ["AWS", "Security", "DevOps"]
-tags: ["AWS", "IAM", "STS", "IAM Groups", "Session Revocation", "Cloud Security", "Architecture"]
+tags: ["AWS", "IAM", "STS", "MFA", "IAM Groups", "Session Revocation", "Cloud Security", "Architecture"]
 aliases: ["/aws/iam/aws-iam-assume-role-root-vs-user-deep-dive/", "/posts/aws-iam-assume-role-root-vs-user-deep-dive/"]
 author: "DevOps Engineer"
 showToc: true
 TocOpen: true
 draft: false
-summary: "Episode 2 of the AWS IAM series: comparing ':root' vs ':user/name' in Trust Policies, Double-Lock AND logic, scaling access with IAM Groups, hardening ':root' with Condition guardrails, why removing a user doesn't kill active STS sessions, and how to revoke active sessions with aws:TokenIssueTime."
+summary: "Episode 2 of the AWS IAM series: comparing ':root' vs ':user/name' in Trust Policies, Double-Lock AND logic, scaling access with IAM Groups, hardening ':root' with Condition guardrails, why removing a user doesn't kill active STS sessions, revoking sessions with aws:TokenIssueTime, plus a complete 10-step MFA-protected AdminRole hardening lab."
 ---
 
 ## Official Documentation & Series Links
@@ -655,7 +655,333 @@ Finally, remove the temporary `[dev-test]` and `[dev-bob]` profiles from `~/.aws
 
 ---
 
-## 8. CLI Reference: Finding IAM Roles & Inspecting Policies
+## 8. Bonus Hands-On Lab: Hardening an IAM Admin User with an MFA-Protected `AdminRole`
+
+A common real-world application of `:root` + `Condition` guardrails is hardening a break-glass or sandbox `admin` IAM user so its long-lived `AKIA...` keys **hold zero direct AWS permissions** and can **only** assume an MFA-protected `AdminRole` to obtain short-lived `ASIA...` credentials.
+
+Replace `123456789012` with your own AWS Account ID. Every command below is copy-and-run from top to bottom.
+
+> **Note:** This runbook assumes a **new or unhardened `admin` user**. If you are re-running it on an already-hardened workstation, use a new role name and MFA device name (instead of `AdminRole` and `admin-phone`) and append `--profile admin-mfa` to the administrative `aws iam` commands.
+
+### 8.1 Pre-Flight Checks
+
+```bash
+aws sts get-caller-identity
+aws iam get-role --role-name AdminRole
+aws iam list-mfa-devices --user-name admin
+aws iam list-virtual-mfa-devices --assignment-status Unassigned
+date -u
+```
+
+*Verify:* Your active identity has IAM permissions; on a fresh setup, `get-role` returns `NoSuchEntity`, `list-mfa-devices` returns `[]`, and `date -u` is within a few seconds of your phone's UTC clock.
+
+*(If the `admin` user and access keys do not exist yet, create them with Root or an existing admin and add the keys to `~/.aws/credentials`; otherwise skip these two lines:)*
+
+```bash
+aws iam create-user --user-name admin
+aws iam create-access-key --user-name admin
+```
+
+---
+
+### 8.2 Create `AdminRole` with an MFA + PrincipalArn Trust Policy
+
+The Trust Policy guards only the `sts:AssumeRole` entry point — it grants no S3/EC2 permissions. Here it locks down **both** `aws:MultiFactorAuthPresent: "true"` and `aws:PrincipalArn`, so only `user/admin` presenting a valid MFA code can mint temporary credentials:
+
+```bash
+cat > trust-policy.json <<'EOF'
+{
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Sid": "AllowAdminUserWithMFA",
+            "Effect": "Allow",
+            "Principal": {
+                "AWS": "arn:aws:iam::123456789012:root"
+            },
+            "Action": "sts:AssumeRole",
+            "Condition": {
+                "Bool": {
+                    "aws:MultiFactorAuthPresent": "true"
+                },
+                "ArnEquals": {
+                    "aws:PrincipalArn": "arn:aws:iam::123456789012:user/admin"
+                }
+            }
+        }
+    ]
+}
+EOF
+
+aws iam create-role \
+  --role-name AdminRole \
+  --assume-role-policy-document file://trust-policy.json \
+  --max-session-duration 3600 \
+  --description "MFA-protected administrator role"
+```
+
+*(Default session duration is 1 hour / `3600` seconds, configurable up to 12 hours / `43200` seconds; set `14400` for 4 hours if you want fewer MFA prompts.)*
+
+*Verify:*
+```bash
+aws iam get-role \
+  --role-name AdminRole \
+  --query 'Role.{Arn:Arn,MaxSession:MaxSessionDuration,TrustPolicy:AssumeRolePolicyDocument}'
+```
+The output shows `arn:aws:iam::123456789012:role/AdminRole` with the `AllowAdminUserWithMFA` dual-condition Trust Policy.
+
+---
+
+### 8.3 Attach `AdministratorAccess` to `AdminRole`
+
+```bash
+aws iam attach-role-policy \
+  --role-name AdminRole \
+  --policy-arn arn:aws:iam::aws:policy/AdministratorAccess
+```
+
+*Verify:*
+```bash
+aws iam list-attached-role-policies --role-name AdminRole
+```
+`AttachedPolicies` includes `AdministratorAccess`.
+
+---
+
+### 8.4 Attach Inline Policy `AllowAssumeAdminRole` to `user/admin`
+
+```bash
+cat > allow-assume-role.json <<'EOF'
+{
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Sid": "AllowAssumeAdminRoleOnly",
+            "Effect": "Allow",
+            "Action": "sts:AssumeRole",
+            "Resource": "arn:aws:iam::123456789012:role/AdminRole"
+        }
+    ]
+}
+EOF
+
+aws iam put-user-policy \
+  --user-name admin \
+  --policy-name AllowAssumeAdminRole \
+  --policy-document file://allow-assume-role.json
+```
+
+*Verify:*
+```bash
+aws iam list-user-policies --user-name admin
+aws iam get-user-policy --user-name admin --policy-name AllowAssumeAdminRole
+```
+`PolicyNames` shows `["AllowAssumeAdminRole"]`, allowing only `sts:AssumeRole` on `role/AdminRole`.
+
+---
+
+### 8.5 Create and Bind Virtual MFA Device `admin-phone`
+
+> ⚠️ **WARNING: Plaintext MFA Seed Exposure Risk**  
+> The command below writes the permanent Base32 TOTP seed in plaintext to `mfa-seed.txt`. Never expose its contents in screen recordings, screenshots, or Git commits, and securely delete the file immediately after binding.
+
+```bash
+umask 077
+
+aws iam create-virtual-mfa-device \
+  --virtual-mfa-device-name admin-phone \
+  --outfile mfa-seed.txt \
+  --bootstrap-method Base32StringSeed
+
+ls -la mfa-seed.txt
+```
+
+*Verify:* Outputs `arn:aws:iam::123456789012:mfa/admin-phone`, and `mfa-seed.txt` has permissions `-rw-------`.
+
+Import the seed into your authenticator app (choose Option A or Option B):
+
+* **Option A (Manual entry):**
+```bash
+cat mfa-seed.txt; echo
+```
+In your authenticator app, choose **Enter a setup key** and select **Time-based (TOTP)**.
+
+* **Option B (Terminal QR code):**
+```bash
+sudo apt-get update && sudo apt-get install -y qrencode
+printf 'otpauth://totp/AWS-123456789012:admin?secret=%s&issuer=AWS\n' \
+  "$(tr -d '[:space:]' < mfa-seed.txt)" | qrencode -t ansiutf8
+clear
+```
+
+Wait for **two consecutive 6-digit TOTP codes** (replace `CODE1` and `CODE2`), bind the MFA device, and shred the seed file:
+
+```bash
+aws iam enable-mfa-device \
+  --user-name admin \
+  --serial-number arn:aws:iam::123456789012:mfa/admin-phone \
+  --authentication-code1 "CODE1" \
+  --authentication-code2 "CODE2"
+
+shred -u mfa-seed.txt 2>/dev/null || rm -f mfa-seed.txt
+umask 022
+```
+
+*Verify:*
+```bash
+aws iam list-mfa-devices --user-name admin
+ls -la mfa-seed.txt
+```
+`MFADevices` contains `arn:aws:iam::123456789012:mfa/admin-phone`, and `ls` reports `No such file or directory`.
+
+---
+
+### 8.6 Configure `[profile admin-mfa]` in `~/.aws/config`
+
+This adds a new MFA role profile without modifying any existing SSO or `dev-test` profiles:
+
+```bash
+aws configure set source_profile default --profile admin-mfa
+aws configure set role_arn arn:aws:iam::123456789012:role/AdminRole --profile admin-mfa
+aws configure set mfa_serial arn:aws:iam::123456789012:mfa/admin-phone --profile admin-mfa
+
+tail -n 10 ~/.aws/config
+```
+
+*(If you increased `--max-session-duration` to `14400` in Step 8.2, also run: `aws configure set duration_seconds 14400 --profile admin-mfa`.)*
+
+*Verify:* The tail of `~/.aws/config` displays `[profile admin-mfa]` with `source_profile`, `role_arn`, and `mfa_serial`, leaving other profiles untouched.
+
+---
+
+### 8.7 Verify `admin-mfa` Before Removing Direct Permissions
+
+```bash
+aws sts get-caller-identity --profile admin-mfa
+aws s3 ls --profile admin-mfa
+env | grep -oE '^AWS_[A-Z_]+'
+aws configure export-credentials --profile admin-mfa | grep Expiration
+```
+
+*Verify:*
+1. The first command prompts for your 6-digit MFA code, exchanges it for temporary `ASIA...` credentials in the background, and prints `arn:aws:sts::123456789012:assumed-role/AdminRole/botocore-session-...`.
+2. `aws s3 ls --profile admin-mfa` lists your buckets without prompting for MFA again (cached by AWS CLI).
+3. `env` shows no conflicting `AWS_*` overrides.
+4. `export-credentials` prints the session `Expiration`. *(If you see `AccessDenied` right after creating the policy, wait 10–60 seconds for IAM propagation and retry.)*
+
+---
+
+### 8.8 Detach `AdministratorAccess` from `user/admin` and Run 5 Acceptance Checks
+
+Only run this **after Step 8.7 succeeds completely**:
+
+```bash
+aws iam detach-user-policy \
+  --user-name admin \
+  --policy-arn arn:aws:iam::aws:policy/AdministratorAccess \
+  --profile admin-mfa
+
+rm -f trust-policy.json allow-assume-role.json
+sleep 15
+```
+
+Run all 5 acceptance checks:
+
+```bash
+aws iam list-attached-user-policies --user-name admin --profile admin-mfa
+aws iam list-user-policies --user-name admin --profile admin-mfa
+aws iam list-groups-for-user --user-name admin --profile admin-mfa
+aws s3 ls
+aws sts assume-role \
+  --role-arn arn:aws:iam::123456789012:role/AdminRole \
+  --role-session-name test-no-mfa
+```
+
+*Verify:* The first three commands return `[]`, `["AllowAssumeAdminRole"]`, and `[]`. Commands 4 and 5 both return **`AccessDenied`** (wait 30–60 seconds and re-test if command 4 still succeeds briefly due to IAM propagation).
+
+---
+
+### 8.9 (Optional) Make MFA `AdminRole` Your `default` Profile
+
+To avoid typing `--profile admin-mfa` on every command, rename `[default]` in `~/.aws/credentials` to `[admin-base]` and wire `[default]` in `~/.aws/config` to assume `AdminRole` via MFA:
+
+```bash
+grep '^\[' ~/.aws/credentials
+cp -p ~/.aws/credentials ~/.aws/credentials.bak
+sed -i 's/^\[default\]/[admin-base]/' ~/.aws/credentials
+grep '^\[' ~/.aws/credentials
+
+aws configure set source_profile admin-base
+aws configure set role_arn arn:aws:iam::123456789012:role/AdminRole
+aws configure set mfa_serial arn:aws:iam::123456789012:mfa/admin-phone
+aws configure set source_profile admin-base --profile admin-mfa
+```
+
+*Verify:* `aws s3 ls --profile admin-base` returns **`AccessDenied`**, while bare `aws s3 ls` automatically assumes `AdminRole` with MFA. Once confirmed, remove the backup: `rm -f ~/.aws/credentials.bak`.
+
+---
+
+### 8.10 Emergency Session Revocation & Full Teardown / Rollback
+
+* **Immediately invalidate all active temporary sessions on `AdminRole`** (adds an explicit `Deny` inline policy using `aws:TokenIssueTime`):
+
+```bash
+cat > revoke-sessions.json <<EOF
+{
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Effect": "Deny",
+            "Action": "*",
+            "Resource": "*",
+            "Condition": {
+                "DateLessThan": {
+                    "aws:TokenIssueTime": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+                }
+            }
+        }
+    ]
+}
+EOF
+
+aws iam put-role-policy \
+  --role-name AdminRole \
+  --policy-name AWSRevokeOlderSessions \
+  --policy-document file://revoke-sessions.json \
+  --profile admin-mfa
+
+rm -f revoke-sessions.json
+```
+
+*Verify:* `aws iam list-role-policies --role-name AdminRole --profile admin-mfa` includes `AWSRevokeOlderSessions`.
+
+* **Full teardown of `AdminRole`, policies, and virtual MFA device** *(ensure you still have another admin or Root access path before running)*:
+
+```bash
+aws iam detach-role-policy \
+  --role-name AdminRole \
+  --policy-arn arn:aws:iam::aws:policy/AdministratorAccess
+aws iam delete-role-policy \
+  --role-name AdminRole \
+  --policy-name AWSRevokeOlderSessions 2>/dev/null || true
+aws iam delete-role --role-name AdminRole
+
+aws iam delete-user-policy \
+  --user-name admin \
+  --policy-name AllowAssumeAdminRole
+
+aws iam deactivate-mfa-device \
+  --user-name admin \
+  --serial-number arn:aws:iam::123456789012:mfa/admin-phone
+aws iam delete-virtual-mfa-device \
+  --serial-number arn:aws:iam::123456789012:mfa/admin-phone
+```
+
+*Verify:* `aws iam get-role --role-name AdminRole` returns `NoSuchEntity`, and `aws iam list-mfa-devices --user-name admin` returns `[]`.
+
+---
+
+## 9. CLI Reference: Finding IAM Roles & Inspecting Policies
 
 When debugging `AccessDenied` errors or auditing an existing AWS account, start by confirming your active identity, then locate the target role and inspect **both** sides of its anatomy (its **Trust Policy** and its **Permissions Policies**).
 
@@ -755,7 +1081,7 @@ aws iam list-role-policies --role-name AppBackendRole
 
 ---
 
-## 9. From This Lab to Modern Production
+## 10. From This Lab to Modern Production
 
 Using IAM Users (`AKIA...` keys) and IAM Groups is the clearest way to learn how Trust Policies, Double-Lock evaluation, and STS session revocation work. In modern production environments, however, teams eliminate static `AKIA...` keys wherever possible:
 
@@ -767,7 +1093,7 @@ Even as the front-door authentication method modernizes, **the exact same engine
 
 ---
 
-## 10. Summary for Certification Exams
+## 11. Summary for Certification Exams
 
 1. **Same-Account Direct Resource Policy uses OR Logic (with caveats)**: When no explicit `Deny`, SCP, RCP, Permissions Boundary, or Session Policy blocks the call, a same-account Trust Policy that names a user directly allows `sts:AssumeRole` without a user identity policy.
 2. **Account Root (`:root`) Delegation requires AND Logic (Double-Lock)**: Specifying `:root` delegates authority to the account; the caller (or their IAM Group) **must** also have an identity policy allowing `sts:AssumeRole`. Pair `:root` with `Condition` guardrails (`aws:PrincipalArn`, `aws:PrincipalOrgID`, `sts:ExternalId`, MFA) in production.
