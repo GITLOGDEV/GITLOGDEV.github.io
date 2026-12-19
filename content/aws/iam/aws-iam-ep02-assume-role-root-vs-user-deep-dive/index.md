@@ -962,7 +962,7 @@ aws configure set source_profile admin-base --profile admin-mfa
 
 ### 8.10 Emergency Session Revocation & Full Teardown / Rollback
 
-* **Immediately invalidate all active temporary sessions on `AdminRole`** (adds an explicit `Deny` inline policy using `aws:TokenIssueTime`). *Note: running this with `--profile admin-mfa` also revokes **your own** current active session, so your next command will prompt for a fresh MFA code:*
+* **Immediately invalidate all active temporary sessions on `AdminRole`** (adds an explicit `Deny` inline policy using `aws:TokenIssueTime`). *Note: running this with `--profile admin-mfa` also revokes **your own** current active session:*
 
 ```bash
 cat > revoke-sessions.json <<EOF
@@ -992,7 +992,7 @@ aws iam put-role-policy \
 rm -f revoke-sessions.json
 ```
 
-*Verify:* `aws iam list-role-policies --role-name AdminRole --profile admin-mfa` prompts for a new MFA code (because your previous session was revoked) and includes `AWSRevokeOlderSessions`.
+*Verify:* Wait ~10 seconds for IAM propagation. Running `aws iam list-role-policies --role-name AdminRole --profile admin-mfa` immediately will likely return `AccessDenied` (because AWS CLI reuses the locally cached, now-revoked token). Clear the cached role credentials (`rm -f ~/.aws/cli/cache/*.json`) and re-run it to trigger a fresh MFA prompt and confirm `AWSRevokeOlderSessions` appears.
 
 * **Full teardown of `AdminRole`, policies, and virtual MFA device** — **do NOT run this sequence with `--profile admin-mfa`**, because detaching `AdministratorAccess` or deleting `AdminRole` mid-way will cut off your own permissions for the remaining commands. Execute it from a **separate admin or Root identity**:
 
@@ -1069,7 +1069,7 @@ Both `sts:AssumeRole` and `sts:GetSessionToken` only prompt for **1 MFA code per
 | **Policy maintenance** | Fragile: requires explicit `Deny` + `NotAction` + `BoolIfExists` patch | Clean: MFA condition lives once in Trust Policy |
 | **Native CLI auto-prompt & cache** | Typically unsupported (manual `export` or wrapper script) | Native via `~/.aws/config` (`source_profile`, `role_arn`, `mfa_serial`) |
 | **Cross-account / session policy / name** | Not supported | Supported (+ role-level `Revoke active sessions`) |
-| **Default / allowed duration** | Default 12 hours (15 min – 36 hours) | Default 1 hour (role max configurable 1 – 12 hours) |
+| **Default / allowed duration** | IAM users: default 12 h (15 min – 36 h); Root: default 1 h (15 min – 1 h) | Default 1 h (15 min / 900 s – role max up to 12 h; role chaining capped at 1 h) |
 
 If you tried locking down `user/admin` with `GetSessionToken` instead of stripping `AdministratorAccess`, you'd have to attach a tricky explicit `Deny` guardrail like:
 
@@ -1099,7 +1099,7 @@ If you tried locking down `user/admin` with `GetSessionToken` instead of strippi
   ]
 }
 ```
-Notice the classic foot-gun: you **must** use `BoolIfExists` instead of `Bool`, because requests signed directly with long-lived `AKIA...` keys often omit `aws:MultiFactorAuthPresent` entirely (using `Bool` lets them slip straight through), and maintaining `NotAction` exclusions is easy to get wrong.
+Notice the classic foot-gun: you **must** use `BoolIfExists` instead of `Bool`, because requests signed directly with long-lived `AKIA...` keys often omit `aws:MultiFactorAuthPresent` entirely (using `Bool` lets them slip straight through), and maintaining `NotAction` exclusions is easy to get wrong. *(Security note: in real accounts, scope those self-service IAM exceptions to `${aws:username}`—per AWS's official self-manage MFA policy example—so an attacker with static keys for a user who hasn't bound MFA yet can't manage another user's MFA device.)*
 
 > **Console Login Note:** Signing in to the AWS Console as an IAM User or Root uses `signin.aws.amazon.com` and logs `ConsoleLogin` in CloudTrail (not `GetSessionToken`), though downstream actions behave similarly and typically retain `aws:MultiFactorAuthPresent` / `aws:MultiFactorAuthAge`. Clicking **Switch Role** in the Console invokes `sts:AssumeRole`.
 
@@ -1129,6 +1129,9 @@ Notice the classic foot-gun: you **must** use `BoolIfExists` instead of `Bool`, 
 Terraform's `provider "aws"` `assume_role` block generally does not handle interactive MFA prompts directly. The smoothest workflow reuses your cached `admin-mfa` CLI session:
 
 ```bash
+# 0. When refreshing an expired session, clear old env vars first so they don't override --profile
+unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_CREDENTIAL_EXPIRATION
+
 # 1. Trigger MFA prompt once and cache (skipped automatically while cache is fresh)
 aws sts get-caller-identity --profile admin-mfa
 
