@@ -1,14 +1,14 @@
 ---
-title: "AWS IAM EP02 | AssumeRole Deep Dive: :root vs. :user/name, IAM Groups, and Session Revocation"
-date: 2026-12-18T03:00:00Z
+title: "AWS IAM EP02 | AssumeRole Deep Dive: :root vs. :user/name, IAM Groups, MFA Hardening, and Session Revocation"
+date: 2026-12-19T03:00:00Z
 categories: ["AWS", "Security", "DevOps"]
-tags: ["AWS", "IAM", "STS", "MFA", "IAM Groups", "Session Revocation", "Cloud Security", "Architecture"]
+tags: ["AWS", "IAM", "STS", "MFA", "GetSessionToken", "Terraform", "IAM Groups", "Session Revocation", "Cloud Security", "Architecture"]
 aliases: ["/aws/iam/aws-iam-assume-role-root-vs-user-deep-dive/", "/posts/aws-iam-assume-role-root-vs-user-deep-dive/"]
 author: "DevOps Engineer"
 showToc: true
 TocOpen: true
 draft: false
-summary: "Episode 2 of the AWS IAM series: comparing ':root' vs ':user/name' in Trust Policies, Double-Lock AND logic, scaling access with IAM Groups, hardening ':root' with Condition guardrails, why removing a user doesn't kill active STS sessions, revoking sessions with aws:TokenIssueTime, plus a complete 10-step MFA-protected AdminRole hardening lab."
+summary: "Episode 2 of the AWS IAM series: comparing ':root' vs ':user/name' in Trust Policies, Double-Lock AND logic, scaling access with IAM Groups, hardening ':root' with Condition guardrails, revoking active STS sessions with aws:TokenIssueTime, a complete 10-step MFA-protected AdminRole hardening lab with troubleshooting and residual-risk analysis, plus AssumeRole vs. GetSessionToken and Terraform MFA workflows."
 ---
 
 ## Official Documentation & Series Links
@@ -35,9 +35,9 @@ In [EP01](/aws/iam/aws-iam-ep01-under-the-hood-roles-trust-policies-sts/), we bu
 > `dev-test` runs the exact same command, and it fails with:  
 > **`An error occurred (AccessDenied)`**!
 
-Why did it work without any identity policies the first time? Why did changing the principal to `:root` break access? And why do production security benchmarks strongly favor `:root` (typically paired with `Condition` guardrails) over hardcoding individual usernames?
+Why did it work without any identity policies the first time? Why did changing the principal to `:root` break access? And why do production teams typically prefer `:root` (paired with IAM policies, `Condition` guardrails, or SSO/Federation) over hardcoding individual IAM usernames?
 
-Let's trace the AWS policy evaluation engine, compare both approaches in real enterprise environments, and walk through an end-to-end lab — including the offboarding trap that catches even experienced cloud engineers.
+Let's trace the AWS policy evaluation engine, compare both approaches in real enterprise environments, walk through two end-to-end labs — including the offboarding trap and MFA-protected `AdminRole` hardening — and clarify `AssumeRole` vs. `GetSessionToken` plus Terraform MFA usage.
 
 ---
 
@@ -123,7 +123,7 @@ $$\text{Request Allowed} = (\text{Identity Policy Allows}) \lor (\text{Direct Re
 > 2. **Cross-Account Requests**: Whenever the caller and the role are in different AWS accounts, **both** the caller's Identity Policy and the role's Trust Policy must allow the action (`AND`), even if the Trust Policy names the user directly.
 
 ```text
-                dev-test calls sts:AssumeRole
+          dev-test calls sts:AssumeRole (same-account)
                               │
                               ▼
                [ Explicit Deny / SCP / Boundary? ]
@@ -147,7 +147,7 @@ $$\text{Request Allowed} = (\text{Identity Policy Allows}) \lor (\text{Direct Re
 * **Under Pattern B (`:root`)**:  
   The Trust Policy specifies `:root`. It does **not** directly authorize `dev-test`; it delegates the decision to Account `123456789012`. AWS therefore checks `dev-test`'s identity policies (attached directly or via an IAM Group). With none present, the request hits **Implicit Deny**.
 * **If the Trust Policy trusts neither `dev-test` nor `:root`** (for example, it is empty or only trusts a different account):  
-  Even if `dev-test` has `AdministratorAccess` or an explicit `sts:AssumeRole` identity policy, the call is **immediately denied** — an identity policy alone can never bypass a missing trust relationship.
+  Even if `dev-test` has `AdministratorAccess` or an explicit `sts:AssumeRole` identity policy, the call is **immediately denied** — an identity policy alone cannot bypass a missing trust relationship.
 
 This is why Pattern B enforces the **Double-Lock**:
 * **Lock 1 (Role side)**: Trust Policy delegates to `:root` (ideally narrowed with `Condition` guardrails).
@@ -163,7 +163,7 @@ If Pattern A works in a single step, why do production teams avoid hardcoding us
 | :--- | :--- | :--- |
 | **Delegation Architecture** | Resource-centric (Role enumerates callers) | Identity-centric (IAM Admin controls access) |
 | **AWS Evaluation Logic** | Same-account **OR** logic | Enforced **AND** logic (Double-Lock) |
-| **2,048-Character Size Limit** | **Fails at scale** (max ~15–20 user ARNs) | **Stays compact** (1 Principal ARN; watch `Condition` growth) |
+| **2,048-Character Default Quota** | **Fails at scale** (max ~15–20 user ARNs) | **Stays compact** (1 Principal ARN; watch `Condition` growth) |
 | **Employee Offboarding** | **High Risk**: Must edit every role's trust policy | **Centralized**: Remove from group/delete user to block new `AssumeRole` calls (+ revoke active sessions if immediate cutoff is needed) |
 | **Deleted-Principal Trap** | **Breaks on recreate**: ARN turns into `AIDA...`/`AROA...` unique ID | **Immune**: Role never hardcodes user/role unique IDs |
 | **IAM Group Support** | **Impossible** (Groups cannot be Principals) | **Full Support** (Attach `sts:AssumeRole` to an IAM Group) |
@@ -173,15 +173,15 @@ If Pattern A works in a single step, why do production teams avoid hardcoding us
 
 ## 6. The Four Enterprise Realities (Plus Production Guardrails)
 
-### Reality 1: The 2,048-Character Hard Limit
+### Reality 1: The 2,048-Character Default Quota
 
-In AWS IAM, role trust policies have a hard document size limit of **2,048 characters** (excluding whitespace such as spaces and newlines).
+In AWS IAM, role trust policies have a **default quota of 2,048 characters** (excluding whitespace such as spaces and newlines).
 
 A typical enterprise user ARN:
 ```text
 arn:aws:iam::123456789012:user/engineering-backend-alice
 ```
-That single ARN is **56 characters**. Once you add 15 to 20 engineers into a Trust Policy alongside JSON boilerplate, `aws iam update-assume-role-policy` fails:
+That single ARN is **56 characters**. Once you add roughly 15 to 20 engineers into a Trust Policy alongside JSON boilerplate, `aws iam update-assume-role-policy` fails:
 ```text
 LimitExceededException: Cannot exceed quota for PolicySize: 2048
 ```
@@ -221,7 +221,7 @@ When `dev-test` leaves the company:
 * **With Pattern B**: Security removes `dev-test` from `BackendTeam` (or deletes the user). That **blocks any new `sts:AssumeRole` calls** across all 50 roles (subject only to brief IAM propagation delay).
 
 > **Critical Reality Check — Offboarding Is NOT Truly Instant Without Session Revocation:**  
-> Removing a user from an IAM Group — or even deleting the IAM user — **does not invalidate `ASIA...` temporary credentials that were already issued**. Those STS tokens remain valid until their `Expiration` time (default **1 hour**, configurable up to **12 hours**).
+> Removing a user from an IAM Group — or even deleting the IAM user — **does not invalidate `ASIA...` temporary credentials that were already issued**. Those STS tokens remain valid until their `Expiration` time (default **1 hour**, role maximum configurable up to **12 hours**).
 >
 > To cut off in-flight sessions immediately, you must **Revoke Active Sessions** on the role by attaching an inline explicit `Deny` policy conditioned on `aws:TokenIssueTime`. Note the blast radius: revoking sessions on `AppBackendRole` invalidates **every older session on that role (including `dev-bob`'s)** — the difference is that `dev-bob` is still in `BackendTeam` and can immediately call `sts:AssumeRole` to get a fresh session, while `dev-test` cannot. We prove this live in Step 7 below.
 
@@ -235,7 +235,7 @@ Because AWS internally binds direct IAM user/role Principals in Trust Policies t
 * If `arn:aws:iam::123456789012:user/dev-test` is deleted, AWS converts the Principal in the Trust Policy to its orphaned unique ID (`AIDA...` for IAM users, `AROA...` for IAM roles).
 * Even if you immediately recreate a brand-new user with the **exact same name** `dev-test`, it receives a **new** `AIDA...` ID and will be **denied** until someone manually updates the Trust Policy.
 
-Delegating to `:root` completely avoids this silent breakage.
+Delegating to `:root` avoids this silent breakage.
 
 ---
 
@@ -260,15 +260,37 @@ Using bare `:root` has one trade-off: if anyone in your account has an overly pe
             "arn:aws:iam::123456789012:user/dev-*",
             "arn:aws:iam::123456789012:role/aws-reserved/sso.amazonaws.com/*"
           ]
-        },
-        "Bool": {
-          "aws:MultiFactorAuthPresent": "true"
         }
       }
     }
   ]
 }
 ```
+
+*(Note: `aws-reserved/sso.amazonaws.com/*` roles are normally used directly by IAM Identity Center Console/CLI sessions; they typically only appear as `AssumeRole` callers during cross-role chaining.)*
+
+> **Do NOT Mix `aws:MultiFactorAuthPresent` into the Same Statement as SSO or Role-Chained Callers:**  
+> Multiple condition keys in the same `Condition` block are evaluated with **AND** logic. IAM Roles — including SSO reserved roles and role-chained sessions — generally do **not** carry `aws:MultiFactorAuthPresent: true` when calling `sts:AssumeRole`. If you require MFA for IAM users calling `AssumeRole`, place it in a **separate statement** targeting those users (as we do in Section 8.2 below):
+>
+> ```json
+> {
+>   "Sid": "AllowIamUsersWithMFAOnly",
+>   "Effect": "Allow",
+>   "Principal": {
+>     "AWS": "arn:aws:iam::123456789012:root"
+>   },
+>   "Action": "sts:AssumeRole",
+>   "Condition": {
+>     "ArnLike": {
+>       "aws:PrincipalArn": "arn:aws:iam::123456789012:user/dev-*"
+>     },
+>     "Bool": {
+>       "aws:MultiFactorAuthPresent": "true"
+>     }
+>   }
+> }
+> ```
+
 Other common production `Condition` keys include `aws:PrincipalOrgID` (restrict to your AWS Organization) and `sts:ExternalId` (prevent confused-deputy attacks for cross-account third-party roles).
 
 ---
@@ -276,6 +298,8 @@ Other common production `Condition` keys include `aws:PrincipalOrgID` (restrict 
 ## 7. Step-by-Step Hands-On Reproduction (Sanitized)
 
 Continuing with `dev-test` and `AppBackendRole` from [EP01](/aws/iam/aws-iam-ep01-under-the-hood-roles-trust-policies-sts/), here is how to reproduce every concept — including the active-session revocation finale — in an AWS sandbox. Replace `123456789012` with your own AWS Account ID.
+
+*(Shell note: Commands below use **Bash** syntax — `cat <<EOF`, `export`, `unset`. On Windows, run them inside **WSL** or **Git Bash**.)*
 
 ### Step 1: Create an Unprivileged User (`dev-test`)
 
@@ -413,7 +437,7 @@ aws sts assume-role \
         "AccessKeyId": "ASIAIOSFODNN7EXAMPLE",
         "SecretAccessKey": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
         "SessionToken": "IQoJb3JpZ2luX2VjE...",
-        "Expiration": "2026-12-18T04:00:00Z"
+        "Expiration": "2026-12-19T04:00:00Z"
     },
     "AssumedRoleUser": {
         "AssumedRoleId": "AROA1234567890EXAMPLE:test-dev",
@@ -470,9 +494,9 @@ Attaching `AllowAssumeAppBackendRole` directly to `dev-test` does not scale acro
 
 ```text
   [dev-test (AKIA... keys)] ──┐
-                               ├──▶ [Group: BackendTeam] ──(sts:AssumeRole)──▶ [Role: AppBackendRole]
-  [dev-bob  (AKIA... keys)] ──┘      (holds AllowAssumeAppBackendRole)         ├─ Trust: :root
-                                                                               └─ Perms: AmazonS3ReadOnlyAccess
+                              ├──> [Group: BackendTeam] ──(sts:AssumeRole)──> [Role: AppBackendRole]
+  [dev-bob  (AKIA... keys)] ──┘    (holds AllowAssumeAppBackendRole)          ├─ Trust: :root
+                                                                              └─ Perms: AmazonS3ReadOnlyAccess
 ```
 
 > **Key Distinction**: An IAM Group has **no credentials/keys** of its own and cannot call `sts:AssumeRole` by itself. Each user (`dev-test`, `dev-bob`) inherits the `sts:AssumeRole` policy from the group and calls STS with their **own** user keys to receive their **own** temporary `ASIA...` session credentials.
@@ -574,6 +598,9 @@ To immediately terminate all in-flight sessions on `AppBackendRole`, attach an i
 * **Via AWS CLI** (exact equivalent of the Console button — run with your admin profile after unsetting the `ASIA...` env vars, or pass `--profile default`):
 
 ```bash
+# Ensure local clock is synced to UTC (compare against your phone or NTP)
+date -u
+
 # Generate current UTC timestamp and write the RevokeOlderSessions inline policy
 CUTOFF_TIME=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 
@@ -603,10 +630,13 @@ aws iam put-role-policy \
   --role-name AppBackendRole \
   --policy-name AWSRevokeOlderSessions \
   --policy-document file://revoke-older-sessions.json
+
+# Allow brief IAM policy propagation before re-testing
+sleep 10
 ```
 
 #### 7.4 Re-Test `dev-test`'s Cached Session (and Compare with `dev-bob`)
-Export `dev-test`'s cached `ASIA...` credentials again and run `aws s3 ls`:
+Wait a few seconds after `put-role-policy` (and verify your local clock wasn't behind AWS UTC — if it was, `dev-test`'s old token could briefly still pass). Export `dev-test`'s cached `ASIA...` credentials again and run `aws s3 ls`:
 ```bash
 export AWS_ACCESS_KEY_ID="<DEV_TEST_CACHED_ASIA_KEY>"
 export AWS_SECRET_ACCESS_KEY="<DEV_TEST_CACHED_SECRET>"
@@ -614,7 +644,7 @@ export AWS_SESSION_TOKEN="<DEV_TEST_CACHED_SESSION_TOKEN>"
 
 aws s3 ls
 ```
-👉 **Result**: **`AccessDenied`!** The explicit `Deny` on `aws:TokenIssueTime` immediately kills the in-flight session.
+👉 **Result**: **`AccessDenied`!** The explicit `Deny` on `aws:TokenIssueTime` kills the in-flight session.
 
 What about `dev-bob`? Any session `dev-bob` minted *before* `${CUTOFF_TIME}` is also invalidated — **but** because `dev-bob` is still in `BackendTeam`, he simply calls `aws sts assume-role --profile dev-bob` once to receive a fresh `ASIA...` session issued *after* `${CUTOFF_TIME}`, and his S3 access works immediately again. Meanwhile, `dev-test` cannot re-assume the role.
 
@@ -659,6 +689,8 @@ Finally, remove the temporary `[dev-test]` and `[dev-bob]` profiles from `~/.aws
 
 A common real-world application of `:root` + `Condition` guardrails is hardening a break-glass or sandbox `admin` IAM user so its long-lived `AKIA...` keys **hold zero direct AWS permissions** and can **only** assume an MFA-protected `AdminRole` to obtain short-lived `ASIA...` credentials.
 
+Think of it as **a safe vs. a pocket**: leaving `AdministratorAccess` on `user/admin` puts a master key in your pocket with no expiry; moving it onto `AdminRole` locks it inside a safe that has **no static `AKIA...` keys** — the Trust Policy guards the door, and `AdministratorAccess` only activates after MFA succeeds.
+
 Replace `123456789012` with your own AWS Account ID. Every command below is copy-and-run from top to bottom.
 
 > **Note:** This runbook assumes a **new or unhardened `admin` user**. If you are re-running it on an already-hardened workstation, use a new role name and MFA device name (instead of `AdminRole` and `admin-phone`) and append `--profile admin-mfa` to the administrative `aws iam` commands.
@@ -673,7 +705,7 @@ aws iam list-virtual-mfa-devices --assignment-status Unassigned
 date -u
 ```
 
-*Verify:* Your active identity has IAM permissions; on a fresh setup, `get-role` returns `NoSuchEntity`, `list-mfa-devices` returns `[]`, and `date -u` is within a few seconds of your phone's UTC clock.
+*Verify:* Your active identity has IAM permissions; on a fresh setup, `get-role` returns `NoSuchEntity`, `list-mfa-devices` returns `"MFADevices": []`, and `date -u` is within a few seconds of your phone's UTC clock.
 
 *(If the `admin` user and access keys do not exist yet, create them with Root or an existing admin and add the keys to `~/.aws/credentials`; otherwise skip these two lines:)*
 
@@ -720,7 +752,7 @@ aws iam create-role \
   --description "MFA-protected administrator role"
 ```
 
-*(Default session duration is 1 hour / `3600` seconds, configurable up to 12 hours / `43200` seconds; set `14400` for 4 hours if you want fewer MFA prompts.)*
+*(Default session duration is 1 hour / `3600` seconds; the role's `--max-session-duration` can be set between `3600` and `43200` seconds / 1–12 hours. Set `14400` for 4 hours if you want fewer MFA prompts, keeping in mind a wider window increases exposure if a temporary cache leaks.)*
 
 *Verify:*
 ```bash
@@ -749,6 +781,8 @@ aws iam list-attached-role-policies --role-name AdminRole
 ---
 
 ### 8.4 Attach Inline Policy `AllowAssumeAdminRole` to `user/admin`
+
+Notice we intentionally do **not** leave `iam:CreateVirtualMFADevice` or `iam:EnableMFADevice` on `user/admin`, so a leaked `AKIA...` key cannot bind a rogue MFA device:
 
 ```bash
 cat > allow-assume-role.json <<'EOF'
@@ -800,18 +834,18 @@ ls -la mfa-seed.txt
 
 Import the seed into your authenticator app (choose Option A or Option B):
 
-* **Option A (Manual entry):**
+* **Option A (Manual entry — works on every OS):**
 ```bash
 cat mfa-seed.txt; echo
 ```
 In your authenticator app, choose **Enter a setup key** and select **Time-based (TOTP)**.
 
-* **Option B (Terminal QR code):**
+* **Option B (Terminal QR code — `apt-get` is for Debian/Ubuntu; macOS users can run `brew install qrencode` or use Option A):**
 ```bash
 sudo apt-get update && sudo apt-get install -y qrencode
 printf 'otpauth://totp/AWS-123456789012:admin?secret=%s&issuer=AWS\n' \
   "$(tr -d '[:space:]' < mfa-seed.txt)" | qrencode -t ansiutf8
-clear
+# Scan with your phone first, then run: clear
 ```
 
 Wait for **two consecutive 6-digit TOTP codes** (replace `CODE1` and `CODE2`), bind the MFA device, and shred the seed file:
@@ -838,7 +872,7 @@ ls -la mfa-seed.txt
 
 ### 8.6 Configure `[profile admin-mfa]` in `~/.aws/config`
 
-This adds a new MFA role profile without modifying any existing SSO or `dev-test` profiles:
+This adds a new MFA role profile without modifying any existing SSO or `dev-test` profiles. *(Privacy reminder: if you ever screenshot or record `cat ~/.aws/config`, crop or redact any `sso_start_url` and unrelated Account IDs in the same file.)*
 
 ```bash
 aws configure set source_profile default --profile admin-mfa
@@ -856,6 +890,8 @@ tail -n 10 ~/.aws/config
 
 ### 8.7 Verify `admin-mfa` Before Removing Direct Permissions
 
+*(Requires a recent AWS CLI v2 release for `aws configure export-credentials`.)*
+
 ```bash
 aws sts get-caller-identity --profile admin-mfa
 aws s3 ls --profile admin-mfa
@@ -865,9 +901,12 @@ aws configure export-credentials --profile admin-mfa | grep Expiration
 
 *Verify:*
 1. The first command prompts for your 6-digit MFA code, exchanges it for temporary `ASIA...` credentials in the background, and prints `arn:aws:sts::123456789012:assumed-role/AdminRole/botocore-session-...`.
-2. `aws s3 ls --profile admin-mfa` lists your buckets without prompting for MFA again (cached by AWS CLI).
+2. `aws s3 ls --profile admin-mfa` lists your buckets without prompting for MFA again.
 3. `env` shows no conflicting `AWS_*` overrides.
 4. `export-credentials` prints the session `Expiration`. *(If you see `AccessDenied` right after creating the policy, wait 10–60 seconds for IAM propagation and retry.)*
+
+> **Why No `export` Is Needed Here — and Why MFA Can Re-Prompt After ~45 Minutes:**  
+> Unlike `[profile dev-test]` (an empty block that prints raw STS JSON without caching), setting `source_profile` + `role_arn` + `mfa_serial` triggers AWS CLI / `botocore` to call `AssumeRole` automatically (using session name `botocore-session-...`) and cache the temporary credentials in `~/.aws/cli/cache/*.json`. For a 1-hour session, `botocore` typically refreshes the cache **roughly 10–15 minutes before expiration** — so calling `--profile admin-mfa` again after ~45 minutes will prompt for a fresh MFA code.
 
 ---
 
@@ -897,13 +936,13 @@ aws sts assume-role \
   --role-session-name test-no-mfa
 ```
 
-*Verify:* The first three commands return `[]`, `["AllowAssumeAdminRole"]`, and `[]`. Commands 4 and 5 both return **`AccessDenied`** (wait 30–60 seconds and re-test if command 4 still succeeds briefly due to IAM propagation).
+*Verify:* The first three commands return JSON objects showing `"AttachedPolicies": []`, `"PolicyNames": ["AllowAssumeAdminRole"]`, and `"Groups": []`. Commands 4 and 5 both return **`AccessDenied`** *(if command 4 still succeeds briefly due to IAM propagation delay, wait 30–60 seconds and re-test)*.
 
 ---
 
 ### 8.9 (Optional) Make MFA `AdminRole` Your `default` Profile
 
-To avoid typing `--profile admin-mfa` on every command, rename `[default]` in `~/.aws/credentials` to `[admin-base]` and wire `[default]` in `~/.aws/config` to assume `AdminRole` via MFA:
+To avoid typing `--profile admin-mfa` on every command, rename `[default]` in `~/.aws/credentials` to `[admin-base]` and wire `[default]` in `~/.aws/config` to assume `AdminRole` via MFA. *(Note: `sed -i` below uses GNU `sed` syntax; on macOS, use `sed -i '' 's/^\[default\]/[admin-base]/' ~/.aws/credentials`.)*
 
 ```bash
 grep '^\[' ~/.aws/credentials
@@ -923,7 +962,7 @@ aws configure set source_profile admin-base --profile admin-mfa
 
 ### 8.10 Emergency Session Revocation & Full Teardown / Rollback
 
-* **Immediately invalidate all active temporary sessions on `AdminRole`** (adds an explicit `Deny` inline policy using `aws:TokenIssueTime`):
+* **Immediately invalidate all active temporary sessions on `AdminRole`** (adds an explicit `Deny` inline policy using `aws:TokenIssueTime`). *Note: running this with `--profile admin-mfa` also revokes **your own** current active session, so your next command will prompt for a fresh MFA code:*
 
 ```bash
 cat > revoke-sessions.json <<EOF
@@ -953,9 +992,9 @@ aws iam put-role-policy \
 rm -f revoke-sessions.json
 ```
 
-*Verify:* `aws iam list-role-policies --role-name AdminRole --profile admin-mfa` includes `AWSRevokeOlderSessions`.
+*Verify:* `aws iam list-role-policies --role-name AdminRole --profile admin-mfa` prompts for a new MFA code (because your previous session was revoked) and includes `AWSRevokeOlderSessions`.
 
-* **Full teardown of `AdminRole`, policies, and virtual MFA device** *(ensure you still have another admin or Root access path before running)*:
+* **Full teardown of `AdminRole`, policies, and virtual MFA device** — **do NOT run this sequence with `--profile admin-mfa`**, because detaching `AdministratorAccess` or deleting `AdminRole` mid-way will cut off your own permissions for the remaining commands. Execute it from a **separate admin or Root identity**:
 
 ```bash
 aws iam detach-role-policy \
@@ -977,11 +1016,134 @@ aws iam delete-virtual-mfa-device \
   --serial-number arn:aws:iam::123456789012:mfa/admin-phone
 ```
 
-*Verify:* `aws iam get-role --role-name AdminRole` returns `NoSuchEntity`, and `aws iam list-mfa-devices --user-name admin` returns `[]`.
+*Verify:* `aws iam get-role --role-name AdminRole` returns `NoSuchEntity`, and `aws iam list-mfa-devices --user-name admin` returns `"MFADevices": []`. Afterward, remove `[profile admin-mfa]` from `~/.aws/config`, clear `~/.aws/cli/cache/` if desired, and restore `[admin-base]` back to `[default]` in `~/.aws/credentials` (plus remove the 3 `default` lines in `~/.aws/config`) if you ran Step 8.9.
 
 ---
 
-## 9. CLI Reference: Finding IAM Roles & Inspecting Policies
+### 8.11 Residual Risk Boundaries (If `user/admin`'s `AKIA...` Leaks)
+
+Assuming `user/admin` has zero direct policies/groups and `AdminRole` enforces both `aws:MultiFactorAuthPresent: "true"` and `aws:PrincipalArn`:
+
+| Action Attempted with Only Leaked `AKIA...` | Typical Result | Why |
+| :--- | :--- | :--- |
+| Direct S3 / EC2 / IAM API calls | `AccessDenied` | `user/admin` holds no business permissions |
+| `sts:AssumeRole` to `AdminRole` without MFA | `AccessDenied` | Blocked by Trust Policy condition |
+| `aws sts get-caller-identity` | Succeeds | Requires no IAM permission; reveals only Account ID & ARN |
+
+*(Also double-check that no S3 bucket policy, KMS key policy, or separate role Trust Policy directly names `user/admin`, and that no `iam:CreateVirtualMFADevice` / `iam:EnableMFADevice` permissions remain.)*
+
+Even with MFA hardening active, watch out for **3 residual risks**:
+1. **Un-expired `ASIA...` temporary credentials** (for example, copied from `~/.aws/cli/cache/` or exported shell variables): deleting `mfa-seed.txt` or editing the Trust Policy won't block an already-minted token — use `AWSRevokeOlderSessions` (Step 8.10) to cut it off.
+2. **Other entry points**: other static keys in `~/.aws/credentials`, cached SSO sessions, any identity holding `iam:UpdateAssumeRolePolicy`, or the Account Root User.
+3. **Human mistakes while inside `AdminRole`**: MFA doesn't prevent accidental deletions. Consider adding a day-to-day `ReadOnlyRole` alongside `AdminRole`.
+
+*(And note on `mfa-seed.txt`: deleting the local file only prevents future theft — if it ever appeared on screen, in logs, or in Git, deactivate and replace the MFA device. In production, always deactivate and rotate any confirmed-leaked `AKIA...` key regardless.)*
+
+---
+
+### 8.12 Quick Troubleshooting Reference (CLI MFA Errors)
+
+| Error | Common Cause | Fix |
+| :--- | :--- | :--- |
+| `EntityAlreadyExists` | A virtual MFA device was created earlier but never bound or deleted | Check `aws iam list-virtual-mfa-devices --assignment-status Unassigned` and delete it, or pick a new name |
+| `InvalidAuthenticationCode` / `MultiFactorAuthentication failed` | Codes weren't consecutive, typed too slowly, seed typo, or clock drift | Check `date -u` and phone auto time sync, then enter two brand-new consecutive codes |
+| `AccessDenied` (on IAM setup/binding commands) | Active profile lacks IAM permissions (e.g., bare `admin`) | Append `--profile admin-mfa` (or use another admin profile) |
+| `LimitExceeded` | User reached max assigned MFA devices | Deactivate and delete an old test device first |
+| `AccessDenied` even after entering MFA code | Trust Policy mismatch, missing `AllowAssumeAdminRole`, or wrong `mfa_serial` | Compare `list-mfa-devices` output against `get-role` Trust Policy |
+
+---
+
+## 9. Going Deeper: `AssumeRole` vs. `GetSessionToken`, Other STS Entry Points, & Terraform
+
+### 9.1 Why `sts:AssumeRole` Is Preferred Over `sts:GetSessionToken` for Static-Key MFA
+
+With long-lived `AKIA...` keys in CLI/API calls, **there is no field inside a normal S3/EC2 request signature to carry a 6-digit MFA code**. That's why CLI MFA generally requires exchanging your static key + TOTP code at STS first for the temporary trio (`ASIA...` Access Key, Secret Key, and Session Token).
+
+Both `sts:AssumeRole` and `sts:GetSessionToken` only prompt for **1 MFA code per session**, and repeat S3/EC2 calls reuse the token without re-prompting. The real difference is whether the issued "wristband" carries the MFA stamp downstream — and how fragile the policy setup is:
+
+| Dimension | `sts:GetSessionToken` | `sts:AssumeRole` (`AdminRole` Approach) |
+| :--- | :--- | :--- |
+| **MFA prompts per session** | 1 time when minting credentials | 1 time when assuming the role |
+| **Carries MFA context downstream?** | **Yes** (`aws:MultiFactorAuthPresent: true`, `aws:MultiFactorAuthAge`) | **Usually no** (checked once at the Trust Policy gate) |
+| **Stops bare `AKIA...` without extra Deny policy?** | **No** (user keeps direct permissions) | **Yes** (user is stripped; MFA sits at the role entrance) |
+| **Policy maintenance** | Fragile: requires explicit `Deny` + `NotAction` + `BoolIfExists` patch | Clean: MFA condition lives once in Trust Policy |
+| **Native CLI auto-prompt & cache** | Typically unsupported (manual `export` or wrapper script) | Native via `~/.aws/config` (`source_profile`, `role_arn`, `mfa_serial`) |
+| **Cross-account / session policy / name** | Not supported | Supported (+ role-level `Revoke active sessions`) |
+| **Default / allowed duration** | Default 12 hours (15 min – 36 hours) | Default 1 hour (role max configurable 1 – 12 hours) |
+
+If you tried locking down `user/admin` with `GetSessionToken` instead of stripping `AdministratorAccess`, you'd have to attach a tricky explicit `Deny` guardrail like:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "DenyAllExceptListedIfNoMFA",
+      "Effect": "Deny",
+      "NotAction": [
+        "iam:CreateVirtualMFADevice",
+        "iam:EnableMFADevice",
+        "iam:GetUser",
+        "iam:ListMFADevices",
+        "iam:ListVirtualMFADevices",
+        "iam:ResyncMFADevice",
+        "sts:GetSessionToken"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "BoolIfExists": {
+          "aws:MultiFactorAuthPresent": "false"
+        }
+      }
+    }
+  ]
+}
+```
+Notice the classic foot-gun: you **must** use `BoolIfExists` instead of `Bool`, because requests signed directly with long-lived `AKIA...` keys often omit `aws:MultiFactorAuthPresent` entirely (using `Bool` lets them slip straight through), and maintaining `NotAction` exclusions is easy to get wrong.
+
+> **Console Login Note:** Signing in to the AWS Console as an IAM User or Root uses `signin.aws.amazon.com` and logs `ConsoleLogin` in CloudTrail (not `GetSessionToken`), though downstream actions behave similarly and typically retain `aws:MultiFactorAuthPresent` / `aws:MultiFactorAuthAge`. Clicking **Switch Role** in the Console invokes `sts:AssumeRole`.
+
+**How to phrase this accurately:** Avoid calling `GetSessionToken` "deprecated" — AWS has not deprecated it, and it remains useful for three niche cases: (1) policies requiring ongoing `aws:MultiFactorAuthPresent` or `aws:MultiFactorAuthAge` checks, (2) legacy single-account transitions before splitting roles, and (3) theoretical temporary Root credentials (though best practice avoids long-lived Root access keys). A precise framing:
+
+> *"When you're still working with IAM user access keys, `AssumeRole` with MFA is the recommended mainstream approach. `GetSessionToken` isn't deprecated—it's just less common day to day and mostly reserved for special cases that need ongoing MFA checks. In modern production environments, teams typically go one step further with IAM Identity Center (SSO) or federation to avoid long-lived keys altogether."*
+
+---
+
+### 9.2 Other Ways to Mint Temporary `ASIA...` Credentials
+
+`AssumeRole` and `GetSessionToken` aren't the only doors that issue temporary credentials (`ASIA...` Access Key, Secret Key, and Session Token). Depending on whether you're still using static keys:
+
+| Entry Point / Mechanism | Common Use Case | Requires Long-Lived `AKIA...` Key? |
+| :--- | :--- | :--- |
+| **`sts:AssumeRoleWithWebIdentity`** | OIDC federation (GitHub Actions, EKS IRSA, web sign-in) | Usually no |
+| **`sts:AssumeRoleWithSAML`** | Enterprise SAML 2.0 (Okta, Microsoft Entra ID, ADFS) | Usually no |
+| **`sts:GetFederationToken`** | App-issued scoped temporary creds (rare for daily CLI) | Yes (IAM User / Root) |
+| **IAM Identity Center (`sso:GetRoleCredentials`)** | Engineers running `aws sso login` | No |
+| **Platform-vended roles** | EC2 IMDSv2, ECS Task Role, EKS Pod Identity, Lambda | No |
+| **IAM Roles Anywhere** | On-prem / external servers exchanging X.509 certificates | No |
+
+---
+
+### 9.3 Using Terraform with an MFA-Protected Role
+
+Terraform's `provider "aws"` `assume_role` block generally does not handle interactive MFA prompts directly. The smoothest workflow reuses your cached `admin-mfa` CLI session:
+
+```bash
+# 1. Trigger MFA prompt once and cache (skipped automatically while cache is fresh)
+aws sts get-caller-identity --profile admin-mfa
+
+# 2. Export temporary ASIA... credentials into the current shell session
+eval "$(aws configure export-credentials --profile admin-mfa --format env)"
+
+# 3. Run Terraform normally without repeated MFA prompts
+terraform plan
+```
+
+*Avoid hardcoding `profile = "admin-mfa"` inside your `provider "aws"` block when using this method*, so Terraform doesn't clash with the exported environment variables or prompt repeatedly. *(If you do set `profile = "admin-mfa"` directly in `provider "aws"`, Terraform's Go SDK typically doesn't share `~/.aws/cli/cache/` and tends to re-prompt on every run.)* Other common team options include `aws-vault exec admin-mfa -- terraform plan`, `aws sso login --profile <sso_profile>` for humans, and OIDC for CI/CD pipelines.
+
+---
+
+## 10. CLI Reference: Finding IAM Roles & Inspecting Policies
 
 When debugging `AccessDenied` errors or auditing an existing AWS account, start by confirming your active identity, then locate the target role and inspect **both** sides of its anatomy (its **Trust Policy** and its **Permissions Policies**).
 
@@ -1081,22 +1243,24 @@ aws iam list-role-policies --role-name AppBackendRole
 
 ---
 
-## 10. From This Lab to Modern Production
+## 11. From This Lab to Modern Production
 
-Using IAM Users (`AKIA...` keys) and IAM Groups is the clearest way to learn how Trust Policies, Double-Lock evaluation, and STS session revocation work. In modern production environments, however, teams eliminate static `AKIA...` keys wherever possible:
+Starting with `AKIA...` keys in this lab is like walking up to a hotel front desk with a metal key just to watch how the clerk issues an electronic keycard. Real-world production setups throw away the metal key and authenticate directly at the front desk:
 
-* **Human Engineers**: Authenticate through **AWS IAM Identity Center (SSO)** using `aws sso login` or Console Role Switching (backed by SAML/SSO federation).
+* **Small Teams Without SSO Yet**: Keep break-glass/sandbox IAM users stripped of direct permissions and require `~/.aws/config` + `AssumeRole` + MFA (Section 8) so static keys alone grant zero access.
+* **Human Engineers (Production Standard)**: Authenticate through **AWS IAM Identity Center (SSO)** using `aws sso login` or Console Role Switching (backed by SAML/SSO federation) — zero static `AKIA...` keys on laptops.
 * **CI/CD & Terraform Pipelines**: Authenticate via **OIDC Federation** (`sts:AssumeRoleWithWebIdentity`), e.g., GitHub Actions OIDC trusting a specific repo and branch.
 * **AWS Compute Workloads**: Receive platform-vended Roles automatically — **EC2 IMDSv2**, **EKS Pod Identity / IRSA**, and **Lambda Execution Roles**.
 
-Even as the front-door authentication method modernizes, **the exact same engine runs underneath**: every one of those paths still evaluates a Role's Trust Policy + `Condition` guardrails and issues the same three temporary `ASIA...` STS credentials.
+Even as the front-door authentication method modernizes, **the same engine runs underneath**: every path still evaluates a Role's Trust Policy + `Condition` guardrails and issues the same three temporary `ASIA...` STS credentials.
 
 ---
 
-## 11. Summary for Certification Exams
+## 12. Summary for Certification Exams
 
 1. **Same-Account Direct Resource Policy uses OR Logic (with caveats)**: When no explicit `Deny`, SCP, RCP, Permissions Boundary, or Session Policy blocks the call, a same-account Trust Policy that names a user directly allows `sts:AssumeRole` without a user identity policy.
-2. **Account Root (`:root`) Delegation requires AND Logic (Double-Lock)**: Specifying `:root` delegates authority to the account; the caller (or their IAM Group) **must** also have an identity policy allowing `sts:AssumeRole`. Pair `:root` with `Condition` guardrails (`aws:PrincipalArn`, `aws:PrincipalOrgID`, `sts:ExternalId`, MFA) in production.
-3. **Cross-Account Access ALWAYS requires AND Logic**: Even if you name a specific user cross-account, both the calling account's identity policy and the target role's trust policy must explicitly allow the request.
-4. **IAM Groups cannot be Principals (and deleted Principals become `AIDA...`/`AROA...`)**: Trust Policies cannot name IAM Groups and are capped at 2,048 characters (excluding whitespace). Hardcoded user/role ARNs also break into orphaned unique IDs if deleted and recreated.
+2. **Account Root (`:root`) Delegation requires AND Logic (Double-Lock)**: Specifying `:root` delegates authority to the account; the caller (or their IAM Group) **must** also have an identity policy allowing `sts:AssumeRole`. Pair `:root` with `Condition` guardrails (`aws:PrincipalArn`, `aws:PrincipalOrgID`, `sts:ExternalId`, MFA in separate IAM-user statements) in production.
+3. **Cross-Account `AssumeRole` ALWAYS requires AND Logic**: Even if you name a specific user cross-account, both the calling account's identity policy and the target role's trust policy must explicitly allow the request.
+4. **IAM Groups cannot be Principals (and deleted Principals become `AIDA...`/`AROA...`)**: Trust Policies cannot name IAM Groups and have a default quota of 2,048 characters (excluding whitespace). Hardcoded user/role ARNs also break into orphaned unique IDs if deleted and recreated.
 5. **Group Removal Blocks Future Assumes — Not Active Sessions**: Removing a user from an IAM Group stops new `sts:AssumeRole` calls, but existing `ASIA...` tokens remain valid until expiration unless you attach an explicit `Deny` conditioned on `aws:TokenIssueTime` (Revoke Active Sessions).
+6. **`AssumeRole` vs. `GetSessionToken` MFA Context**: `GetSessionToken` preserves `aws:MultiFactorAuthPresent` / `aws:MultiFactorAuthAge` downstream (and enforcing it against static `AKIA...` keys requires `BoolIfExists`, not `Bool`), whereas `AssumeRole` typically validates MFA once at the Trust Policy gate and offers cleaner isolation, cross-account support, and native CLI caching.
