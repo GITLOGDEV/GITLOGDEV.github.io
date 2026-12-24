@@ -648,7 +648,34 @@ aws s3 ls
 
 What about `dev-bob`? Any session `dev-bob` minted *before* `${CUTOFF_TIME}` is also invalidated — **but** because `dev-bob` is still in `BackendTeam`, he simply calls `aws sts assume-role --profile dev-bob` once to receive a fresh `ASIA...` session issued *after* `${CUTOFF_TIME}`, and his S3 access works immediately again. Meanwhile, `dev-test` cannot re-assume the role.
 
-*(Clear the temporary shell variables before cleanup: `unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN`.)*
+*(Clear the temporary shell variables before continuing: `unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN`.)*
+
+#### 7.5 Automatic STS Credential Renewal for `dev-bob` (No More Manual `export`)
+
+You never need to manually run `aws sts assume-role` and copy-paste environment variables every hour when credentials expire. While `dev-bob` and `AppBackendRole` are still active, wire `source_profile` and `role_arn` into `~/.aws/config` so the AWS CLI handles credential exchange, caching, and expiry refresh automatically:
+
+```bash
+# Clear any manually exported ASIA... env vars first so they don't override --profile
+unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+
+aws configure set source_profile dev-bob --profile backend-role
+aws configure set role_arn arn:aws:iam::123456789012:role/AppBackendRole --profile backend-role
+```
+
+**Verify it works:**
+```bash
+aws sts get-caller-identity --profile backend-role
+aws s3 ls --profile backend-role
+```
+If `get-caller-identity` returns `arn:aws:sts::123456789012:assumed-role/AppBackendRole/botocore-session-...`, automatic renewal is active.
+
+**How automatic refresh works under the hood:**
+* **Local CLI (`~/.aws/cli/cache/`)**: The CLI caches the three temporary `ASIA...` keys locally and reuses them across commands. When the 1-hour session expires, the next command detects the expired cache and **silently calls `sts:AssumeRole` again using `dev-bob`** to mint fresh keys. *(If `mfa_serial` is configured, as in Section 8, the CLI prompts once for a 6-digit MFA code to renew.)*
+* **Local Code / AWS SDKs (Python `boto3`, Go, Node.js)**: Point your SDK session/client at the `backend-role` profile — the SDK tracks the `Expiration` timestamp in memory and automatically calls `sts:AssumeRole` before expiry.
+* **AWS Compute Workloads (EC2 / ECS / Lambda / EKS)**: Attach `AppBackendRole` directly to the compute resource (IMDSv2 Instance Profile, ECS Task Role, Lambda Execution Role, or EKS Pod Identity / IRSA). AWS rotates fresh temporary credentials before expiry with **zero** static `AKIA...` keys.
+* **IAM Identity Center (SSO)**: After `aws sso login`, the CLI automatically refreshes the underlying role credentials until the outer SSO session (typically 8–12 hours) expires.
+
+> **Tip (`MaxSessionDuration` & `duration_seconds`):** If refreshing every hour feels too frequent, raise the role's `MaxSessionDuration` (up to 12 hours / `43200` seconds) and set `duration_seconds` in `~/.aws/config` (e.g., `aws configure set duration_seconds 14400 --profile backend-role`).
 
 ---
 
@@ -681,7 +708,7 @@ aws iam delete-user --user-name dev-test
 aws iam delete-user --user-name dev-bob
 ```
 
-Finally, remove the temporary `[dev-test]` and `[dev-bob]` profiles from `~/.aws/credentials` and `~/.aws/config`, and delete the local lab JSON files (`trust-*.json`, `user-assume-policy.json`, `revoke-older-sessions.json`).
+Finally, remove the temporary `[dev-test]`, `[dev-bob]`, and `[profile backend-role]` profiles from `~/.aws/credentials` and `~/.aws/config`, and delete the local lab JSON files (`trust-*.json`, `user-assume-policy.json`, `revoke-older-sessions.json`).
 
 ---
 
