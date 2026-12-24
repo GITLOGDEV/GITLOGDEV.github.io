@@ -712,7 +712,7 @@ Finally, remove the temporary `[dev-test]`, `[dev-bob]`, and `[profile backend-r
 
 ---
 
-## 8. Bonus Hands-On Lab: Hardening an IAM Admin User with an MFA-Protected `AdminRole`
+## 8. Bonus Hands-On Lab: Hardening IAM Users (Admin & Common Team Users) with MFA-Protected Roles
 
 A common real-world application of `:root` + `Condition` guardrails is hardening a break-glass or sandbox `admin` IAM user so its long-lived `AKIA...` keys **hold zero direct AWS permissions** and can **only** assume an MFA-protected `AdminRole` to obtain short-lived `ASIA...` credentials.
 
@@ -1080,6 +1080,104 @@ Even with MFA hardening active, watch out for **3 residual risks**:
 | `AccessDenied` (on IAM setup/binding commands) | Active profile lacks IAM permissions (e.g., bare `admin`) | Append `--profile admin-mfa` (or use another admin profile) |
 | `LimitExceeded` | User reached max assigned MFA devices | Deactivate and delete an old test device first |
 | `AccessDenied` even after entering MFA code | Trust Policy mismatch, missing `AllowAssumeAdminRole`, or wrong `mfa_serial` | Compare `list-mfa-devices` output against `get-role` Trust Policy |
+
+---
+
+### 8.13 Extending MFA to Common / Team Users (`dev-bob` in `BackendTeam` → `AppBackendRole`)
+
+The `AdminRole` lab above locks `aws:PrincipalArn` to a single `user/admin`. For **common / non-admin developers** (such as `dev-bob` or any engineer in `BackendTeam`), you want **every member of the IAM Group** to share the same role (`AppBackendRole`) while still requiring MFA:
+
+| Dimension | Break-Glass Admin (`user/admin` → `AdminRole`) | Common / Team User (`dev-bob` in `BackendTeam` → `AppBackendRole`) |
+| :--- | :--- | :--- |
+| **Who grants `sts:AssumeRole`?** | Inline policy on `user/admin` | Policy attached to IAM Group (`BackendTeam`) |
+| **Role Trust Policy `Principal`** | `arn:aws:iam::123456789012:root` | `arn:aws:iam::123456789012:root` |
+| **Role Trust Policy `Condition`** | `aws:MultiFactorAuthPresent: "true"` **AND** `aws:PrincipalArn: "...:user/admin"` | `aws:MultiFactorAuthPresent: "true"` **only** (group membership controls *who* can assume it) |
+| **MFA Device** | `mfa/admin-phone` bound to `user/admin` | Each user binds their own device (e.g. `mfa/dev-bob-phone` bound to `dev-bob`) |
+| **Local CLI Profile** | `[profile admin-mfa]` (`source_profile`, `role_arn`, `mfa_serial`) | `[profile backend-role]` (`source_profile dev-bob`, `role_arn`, `mfa_serial`) |
+
+#### 1. Require MFA on `AppBackendRole`'s Trust Policy (No Single-User `PrincipalArn` Lock)
+
+Notice we keep `:root` and `aws:MultiFactorAuthPresent: "true"`, without restricting `aws:PrincipalArn`, so any member of `BackendTeam` can assume the role once they present their own MFA code:
+
+```bash
+cat > trust-backend-mfa.json <<'EOF'
+{
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Sid": "RequireMFAForTeamAssumeRole",
+            "Effect": "Allow",
+            "Principal": {
+                "AWS": "arn:aws:iam::123456789012:root"
+            },
+            "Action": "sts:AssumeRole",
+            "Condition": {
+                "Bool": {
+                    "aws:MultiFactorAuthPresent": "true"
+                }
+            }
+        }
+    ]
+}
+EOF
+
+aws iam update-assume-role-policy \
+  --role-name AppBackendRole \
+  --policy-document file://trust-backend-mfa.json \
+  --profile admin-mfa
+
+rm -f trust-backend-mfa.json
+```
+
+#### 2. Bind a Virtual MFA Device to the Common User (`dev-bob`)
+
+As an administrator (`--profile admin-mfa`), create and bind a virtual MFA device for `dev-bob` (or in larger orgs, delegate self-service MFA setup or use IAM Identity Center / SSO):
+
+```bash
+(umask 077; aws iam create-virtual-mfa-device \
+  --virtual-mfa-device-name dev-bob-phone \
+  --outfile dev-bob-mfa-seed.txt \
+  --bootstrap-method Base32StringSeed \
+  --profile admin-mfa)
+
+# Import dev-bob-mfa-seed.txt into dev-bob's authenticator app, then bind with 2 consecutive codes:
+aws iam enable-mfa-device \
+  --user-name dev-bob \
+  --serial-number arn:aws:iam::123456789012:mfa/dev-bob-phone \
+  --authentication-code1 "CODE1" \
+  --authentication-code2 "CODE2" \
+  --profile admin-mfa
+
+shred -u dev-bob-mfa-seed.txt 2>/dev/null || rm -f dev-bob-mfa-seed.txt
+```
+
+#### 3. Add `mfa_serial` to `dev-bob`'s `[profile backend-role]` in `~/.aws/config`
+
+Building directly on Step 7.5, attach `dev-bob`'s MFA serial ARN to the `backend-role` profile:
+
+```bash
+aws configure set source_profile dev-bob --profile backend-role
+aws configure set role_arn arn:aws:iam::123456789012:role/AppBackendRole --profile backend-role
+aws configure set mfa_serial arn:aws:iam::123456789012:mfa/dev-bob-phone --profile backend-role
+```
+
+#### 4. Verify MFA Enforcement for `dev-bob`
+
+```bash
+# 1. Direct AssumeRole WITHOUT MFA now fails immediately
+aws sts assume-role \
+  --role-arn arn:aws:iam::123456789012:role/AppBackendRole \
+  --role-session-name test-bob-no-mfa \
+  --profile dev-bob
+# 👉 Result: AccessDenied
+
+# 2. Using --profile backend-role prompts for dev-bob's 6-digit MFA code, caches ASIA..., and succeeds
+aws sts get-caller-identity --profile backend-role
+aws s3 ls --profile backend-role
+# 👉 Result: SUCCESS (and auto-renews via ~/.aws/cli/cache/ when expired)
+```
+
+*(Important: if a workload such as EC2, Lambda, or GitHub Actions OIDC also assumes `AppBackendRole`, keep a **separate** Trust Policy statement for that service/OIDC principal without `aws:MultiFactorAuthPresent`, since non-human principals never have MFA.)*
 
 ---
 
