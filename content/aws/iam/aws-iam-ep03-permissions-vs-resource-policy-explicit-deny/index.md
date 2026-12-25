@@ -78,6 +78,52 @@ A very common misconception is: *"Can I put business permissions in a new IAM Gr
 | **AWS Managed Policy** *(e.g., `AmazonS3ReadOnlyAccess`)* | Yes | Managed by AWS | Great for labs; often **too broad** for production (e.g., reads *every* bucket) |
 | **Inline Policy** *(embedded 1:1 on a Role)* | **No** | **No** | Reserve strictly for 1:1 lifecycle rules like `AWSRevokeOlderSessions` |
 
+#### Key Differences & When to Use Each
+
+* **Customer Managed Policy (Your Production Default):** Standalone, reusable, and **versioned** (up to 5 versions: `v1`–`v5`). Updating the default version propagates automatically to every Role attached to it, and if a change breaks production you can roll back to a previous version in one command without touching any Role. Use this for almost all application and team permissions.
+* **AWS Managed Policy (Fast Start, Broad Scope):** Pre-built and maintained by AWS (e.g., `AmazonS3ReadOnlyAccess`). Great for quick labs or standard read-only roles, but you cannot edit it and it often grants broader access than least privilege allows (for example, all buckets instead of one bucket).
+* **Inline Policy (Strict 1:1 Coupling):** Embedded directly inside a single Role with no reuse and no version history—if you delete the Role, the policy disappears with it. Reserve it strictly for role-specific lifecycle or emergency rules like `AWSRevokeOlderSessions`.
+
+#### CLI Lifecycle Symmetry: Adding vs. Removing Each Policy Type
+
+Notice how cleanly the AWS CLI commands mirror each other across the three identity policy types:
+
+| Policy Type | Steps to Add | Steps to Remove |
+| :--- | :--- | :--- |
+| **Customer Managed Policy** | **2 steps:** `create-policy` (save to the IAM policy repository) → `attach-role-policy` (attach to a Role) | **2 steps:** `detach-role-policy` from **every** attached Role → `delete-policy` |
+| **AWS Managed Policy** | **1 step:** Already built by AWS — run `attach-role-policy` directly | **1 step:** Run `detach-role-policy` directly *(AWS Managed Policies themselves cannot be deleted)* |
+| **Inline Policy** | **1 step:** Not stored in the repository — embed directly with `put-role-policy` | **1 step:** Remove directly with `delete-role-policy` |
+
+*(When targeting an IAM User or Group instead of a Role, swap `role` for `user` or `group` in the CLI commands—the exact same pattern applies, e.g., `attach-user-policy`, `put-group-policy`, `delete-group-policy`.)*
+
+#### Customer Managed Policy Versioning & 1-Command Rollback
+
+Because Customer Managed Policies support up to **5 versions** (with one active default version), you never overwrite a policy blindly in production:
+
+```bash
+# 1. Publish a new policy version (v2) and make it active across all attached Roles
+aws iam create-policy-version \
+  --policy-arn "${POLICY_ARN}" \
+  --policy-document file://app-shared-s3-read-policy-v2.json \
+  --set-as-default \
+  --profile "${ADMIN_PROFILE}"
+
+# 2. List all saved versions (v1, v2, ...)
+aws iam list-policy-versions --policy-arn "${POLICY_ARN}" --profile "${ADMIN_PROFILE}"
+
+# 3. Instant rollback to v1 if v2 causes an outage (no Role edits needed)
+aws iam set-default-policy-version \
+  --policy-arn "${POLICY_ARN}" \
+  --version-id v1 \
+  --profile "${ADMIN_PROFILE}"
+
+# 4. Before hitting the 5-version limit (or before delete-policy), delete unused non-default versions
+aws iam delete-policy-version \
+  --policy-arn "${POLICY_ARN}" \
+  --version-id v2 \
+  --profile "${ADMIN_PROFILE}"
+```
+
 ---
 
 ## 3. The Only Two JSON Policy Structures in All of AWS
