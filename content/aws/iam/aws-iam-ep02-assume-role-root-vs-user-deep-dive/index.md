@@ -646,7 +646,26 @@ aws s3 ls
 ```
 👉 **Result**: **`AccessDenied`!** The explicit `Deny` on `aws:TokenIssueTime` kills the in-flight session.
 
-What about `dev-bob`? Any session `dev-bob` minted *before* `${CUTOFF_TIME}` is also invalidated — **but** because `dev-bob` is still in `BackendTeam`, he simply calls `aws sts assume-role --profile dev-bob` once to receive a fresh `ASIA...` session issued *after* `${CUTOFF_TIME}`, and his S3 access works immediately again. Meanwhile, `dev-test` cannot re-assume the role.
+**Does this kick out everyone else using `AppBackendRole`?**
+**Yes — it "clears the room" for all old sessions on the role, without permanently revoking active team members.** Look closely at the `AWSRevokeOlderSessions` JSON above: the inline `Deny` policy is attached directly to `AppBackendRole` and its `Condition` only filters on `aws:TokenIssueTime < ${CUTOFF_TIME}`, with no filter on *who* assumed the role. Every `ASIA...` token issued before `${CUTOFF_TIME}` is invalidated immediately — which is the exact underlying logic of the **Revoke active sessions** button in the AWS IAM Console (it always operates at **Role granularity**).
+
+Here is how the two users diverge right after the cutoff:
+* **Offboarded `dev-test` (removed from `BackendTeam`)**: His existing `ASIA...` session immediately fails with `AccessDenied`. Because he is no longer in `BackendTeam`, he can never call `sts:AssumeRole` again — access is permanently terminated.
+* **Active `dev-bob` (still in `BackendTeam`)**: Any `ASIA...` session he minted *before* `${CUTOFF_TIME}` is also invalidated, **but** because he still has `sts:AssumeRole` permission, running `aws sts assume-role --profile dev-bob` (or letting the CLI/SSO auto-refresh) immediately issues a fresh `ASIA...` token stamped *after* `${CUTOFF_TIME}`, restoring S3 access right away.
+
+> **Production Detail — Targeted Single-User Revocation:**
+> On a shared role used by dozens of engineers or live services, a role-wide `AWSRevokeOlderSessions` causes a brief wave of `AccessDenied` errors for everyone until each caller re-assumes the role. To evict **only one specific user** without disrupting other active sessions, callers must use distinguishable session identities (e.g., a predictable `RoleSessionName` enforced via SSO or `sts:RoleSessionName` policy), and you add a second filter to the same `Condition` block matching `aws:userid` (`<RoleUniqueId>:<RoleSessionName>`):
+> ```json
+> "Condition": {
+>   "DateLessThan": {
+>     "aws:TokenIssueTime": "2026-01-01T12:00:00Z"
+>   },
+>   "StringLike": {
+>     "aws:userid": "*:dev-test*"
+>   }
+> }
+> ```
+> Because IAM evaluates multiple condition keys in the same `Condition` block with logical **AND**, only pre-cutoff sessions whose `RoleSessionName` matches `dev-test*` are denied.
 
 *(Clear the temporary shell variables before continuing: `unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN`.)*
 
