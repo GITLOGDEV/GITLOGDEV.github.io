@@ -1,14 +1,14 @@
 ---
-title: "AWS IAM EP03 | Permissions Policy vs. Resource Policy, the Principal Binary Rule, Explicit Deny & Session Revocation"
+title: "AWS IAM EP03 | Permissions Policy vs. Resource Policy: Two-Role Collision Lab, Managed Policies & 5-Second Debugging"
 date: 2026-12-25T12:00:00Z
 categories: ["AWS", "Security", "DevOps"]
-tags: ["AWS", "IAM", "S3", "Resource Policy", "Permissions Policy", "Explicit Deny", "Session Revocation", "Cloud Security", "Architecture"]
-aliases: ["/aws/iam/aws-policy/", "/posts/aws-policy/"]
+tags: ["AWS", "IAM", "S3", "Resource Policy", "Permissions Policy", "Managed Policy", "Explicit Deny", "Cloud Security"]
 author: "DevOps Engineer"
 showToc: true
 TocOpen: true
 draft: false
-summary: "Episode 3 of the AWS IAM series: merging the universal Principal binary rule across all six AWS policy types with Identity-based (Permissions) vs. Resource-based policy evaluation, Explicit Deny, emergency session revocation, hands-on S3 collision labs, and 5-second AccessDenied debugging with IAM Access Troubleshooter."
+aliases: ["/aws/iam/aws-policy/", "/posts/aws-policy/"]
+summary: "Episode 3 of the AWS IAM series: bridging from EP02's MFA-protected AssumeRole door to real resource permissions—why production splits multiple Roles, IAM Groups vs. Customer Managed Policies (multi-service bundling), the two JSON policy templates behind all AWS policies (including SCP & RCP), a 4-round side-by-side S3 collision lab (AppBackendRole vs. QARole), and 5-second AccessDenied debugging."
 ---
 
 ## Official Documentation & Series Links
@@ -16,159 +16,520 @@ summary: "Episode 3 of the AWS IAM series: merging the universal Principal binar
   * [AWS IAM EP01 | Under the Hood: Roles, Trust Policies & STS](/aws/iam/aws-iam-ep01-under-the-hood-roles-trust-policies-sts/)
   * [AWS IAM EP02 | AssumeRole Deep Dive: :root vs. :user/name, IAM Groups, MFA Hardening, and Session Revocation](/aws/iam/aws-iam-ep02-assume-role-root-vs-user-deep-dive/)
 * [AWS IAM User Guide: Identity-based policies and resource-based policies](https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_identity-vs-resource.html)
-* [AWS IAM Policy Reference: JSON Policy Elements: Principal](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_elements_principal.html)
 * [AWS IAM Policy Reference: Policy Evaluation Logic](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_evaluation-logic.html)
-* [AWS IAM User Guide: Cross-Account Resource Access](https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_cross-account.html)
-* [AWS IAM User Guide: Revoking IAM role temporary security credentials](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_use_revoke-sessions.html)
+* [AWS IAM User Guide: Managed policies and inline policies](https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_managed-vs-inline.html)
+* [Amazon S3 User Guide: Bucket policy examples](https://docs.aws.amazon.com/AmazonS3/latest/userguide/example-bucket-policies.html)
 
 ---
 
-## 1. The Opening Hook: Why Removing a User Isn't Enough
+## 1. The Bridge from EP02: The Door Is Open—Now Who Controls the Room?
 
-In [EP02](/aws/iam/aws-iam-ep02-assume-role-root-vs-user-deep-dive/), we built a clean three-layer IAM architecture: `AppBackendRole` with a `:root` Trust Policy, a `BackendTeam` IAM Group holding the `sts:AssumeRole` permission, and S3 permissions attached to the role.
+In **EP02**, we built the front door: `:root` Trust Policies, IAM Groups (`BackendTeam`) holding the `sts:AssumeRole` key, MFA protection on the role entrance, and emergency `Revoke active sessions` (`Effect: "Deny"` on `aws:TokenIssueTime`).
 
-Now imagine `dev-test` leaves the company today. You follow the textbook offboarding step and remove `dev-test` from the `BackendTeam` group. Problem solved?
+Once an engineer assumes a role and walks through that door, the Trust Policy's job is done. If the role has no permissions attached, the room is completely empty—every S3 or EC2 call hits `AccessDenied`.
 
-**Not immediately.**
+That brings us to **Episode 03**:
+1. In real production, **why don't we put everyone in one Role**, and how do **IAM Groups**, **Roles**, and **Managed Policies** fit together?
+2. What is the real difference between an **Identity-based (Permissions) Policy** and a **Resource-based Policy**?
+3. When both policies collide across two different roles (`AppBackendRole` vs. `QARole`), **who wins—and how do you debug `AccessDenied` in 5 seconds?**
 
-Removing a user from a group—or even deleting the IAM user—only blocks them from requesting **new** temporary credentials. If `dev-test` already assumed `AppBackendRole` ten minutes ago, their temporary `ASIA...` keys remain valid until they expire (1 hour by default, up to 12 hours).
+---
 
-In real production environments, teams handle offboarding in two tiers:
-1. **95% of normal offboarding (Cut the source + wait):** Remove the user from IAM Groups and deactivate their access keys / console password (or suspend them in IAM Identity Center / Okta). Let existing short-lived `ASIA...` sessions expire naturally, keep the disabled account for a 30–90 day observation window, then delete it.
-2. **5% of emergency incidents (Compromised keys / abrupt termination):** Run **Revoke active sessions** on the role.
+## 2. The Production IAM Skeleton: Groups vs. Roles vs. Managed Policies
 
-Under the hood, **Revoke active sessions** attaches a single inline policy (`AWSRevokeOlderSessions`) to the role:
+Before touching S3, let's clear up three architectural questions that trip up almost every engineer transitioning from sandbox labs to production.
 
-```json
+```text
+[People / Teams]         [Front Door Keys]          [Isolated Roles]             [Reusable Permission Bundles]
+                                                   (Trust + Permissions)
+dev-test ──┬──► Group: BackendTeam ──(AssumeRole)──► AppBackendRole ◄───┐
+           │     (Users ONLY)                        (Dev/Backend)      │
+           │                                                            ├── Customer Managed Policy
+           └──► Group: QATeam      ──(AssumeRole)──► QARole         ◄───┘   (Bundles S3 + EC2, etc.)
+                 (Users ONLY)                        (QA/Audit)
+                                                        │
+                                                        ▼  API Request
+                                             +-----------------------+
+                                             |   S3 Bucket Resource  |
+                                             | (Resource Policy sits |
+                                             |  directly on bucket)  |
+                                             +-----------------------+
+```
+
+### 1. Why Production Splits Multiple IAM Roles (Instead of One Shared Role)
+An IAM Role is not "the company's single front door"—it is a **job-specific uniform**:
+* **Least privilege & blast radius:** A read-only engineer (`ReadOnlyRole`), a backend app (`AppBackendRole`), a QA tester (`QARole`), and a payment service (`PaymentLambdaRole`) should never share one bucket of permissions.
+* **Different callers require different Trust Policies:** Humans authenticate via IAM/SSO, EC2 trusts `ec2.amazonaws.com`, Lambda trusts `lambda.amazonaws.com`, and GitHub Actions trusts OIDC.
+* **Safer emergency revocation:** Remember from EP02 that **Revoke active sessions** invalidates *every* older session on that role. If 100 people and 50 services share one role, revoking one leaked token takes down the entire company.
+
+### 2. IAM Group vs. Managed Policy (Do NOT Mix Them Up!)
+A very common misconception is: *"Can I put business permissions in a new IAM Group and add my Role to that Group?"*
+
+**No.** AWS enforces a hard boundary:
+* **IAM Groups bundle *people* (IAM Users only):** Groups **cannot** contain IAM Roles, and Groups cannot be nested inside other Groups. In a Role-based architecture, Groups sit *outside* the door and only hold `sts:AssumeRole` permissions (so adding/removing a user never touches a Role's Trust Policy, and business permissions never leak onto static `AKIA...` keys).
+* **Managed Policies bundle *permissions*:** Want 5 different Roles to share the same S3 + EC2 access without copy-pasting JSON? Create **one Customer Managed Policy** and attach it to all 5 Roles.
+* **Can one Managed Policy combine multiple AWS services (like S3 + EC2)?** **Yes.** Inside a single policy's `"Statement": [ ... ]` array, you write one Statement scoped tightly to your S3 bucket ARN and a second Statement for EC2 actions.
+
+### 3. Which Identity Policy Type Belongs in Production?
+
+| Policy Type | Reusable Across Roles? | Version History & Rollback? | Production Verdict |
+| :--- | :--- | :--- | :--- |
+| **Customer Managed Policy** | **Yes** (attach 1 policy to N roles) | **Yes** (up to 5 versions) | **Production default** — least privilege, versioned, Terraform-friendly |
+| **AWS Managed Policy** *(e.g., `AmazonS3ReadOnlyAccess`)* | Yes | Managed by AWS | Great for labs; often **too broad** for production (e.g., reads *every* bucket) |
+| **Inline Policy** *(embedded 1:1 on a Role)* | **No** | **No** | Reserve strictly for 1:1 lifecycle rules like `AWSRevokeOlderSessions` |
+
+---
+
+## 3. The Only Two JSON Policy Structures in All of AWS
+
+AWS has a scary-sounding list of policy names: Permissions Policies, Bucket Policies, Trust Policies, SCPs, RCPs, Permissions Boundaries, Session Policies.
+
+Here is the mental shortcut: **under the hood, every single one of them uses the same JSON grammar and falls into just two structural templates**—**without `Principal`** vs. **with `Principal`**.
+
+```text
++-----------------------------------+         +-----------------------------------+
+|    TEMPLATE A: IDENTITY SIDE      |         |     TEMPLATE B: RESOURCE SIDE     |
+|    (Permissions Policy)           |         |     (S3 Bucket / Trust Policy)    |
+|                                   |         |                                   |
+| Attached to: User, Group, Role    | ------> | Attached to: S3, Role, KMS, SQS   |
+| Answers: "What can I do?"         | Request | Answers: "Who can touch me?"      |
+| Principal field? NO               |         | Principal field? YES (Required)   |
++-----------------------------------+         +-----------------------------------+
+```
+
+### Identity-Based vs. Resource-Based Policy
+
+| Feature | Identity-Based (Permissions) Policy | Resource-Based Policy |
+| :--- | :--- | :--- |
+| **Attached to** | IAM Users, Groups, or Roles | AWS Resources (S3 Buckets, IAM Roles, KMS Keys, SQS, SNS, Lambda) |
+| **Core question** | *"What actions can this identity perform on which resources?"* | *"Which principals are allowed or denied access to this resource?"* |
+| **`Principal` element** | **Not allowed** (implied by the attached identity) | **Required** (must explicitly specify who is allowed or denied) |
+| **Policy storage** | Managed (AWS / Customer) or Inline | Always **inline** on the resource |
+| **Cross-account access** | Cannot grant access to another account's resource alone | Can grant direct cross-account access without `AssumeRole` (e.g., S3, SQS) |
+
+> **Aha! Moment from EP01 & EP02:**
+> An IAM Role's **Trust Policy** is actually a **Resource-based Policy** (Template B) attached to the Role itself—that is why it requires a `"Principal"` field.
+
+### Where Do SCPs, RCPs, and Boundaries Fit?
+
+AWS separates policies into **Grantors** (which actually grant permissions) and **Guardrails** (which only cap maximum permissions or issue an Explicit Deny—they **never** grant permissions on their own). Notice how even the guardrails reuse the exact same two JSON templates:
+
+| Role in AWS | Policy Type | Underlying JSON Template | Purpose |
+| :--- | :--- | :--- | :--- |
+| **Grantor** *(EP03 Focus)* | **Identity-based Policy** | **Template A** *(No `Principal`)* | Grants permissions to Users, Groups, and Roles |
+| **Grantor** *(EP03 Focus)* | **Resource-based Policy** | **Template B** *(Has `Principal`)* | Grants/denies access directly on S3, Role Trust, KMS, SQS, etc. |
+| **Guardrail** *(Cannot grant alone)* | **SCP** / **Permissions Boundary** / **Session Policy** | **Template A** *(No `Principal`)* | Sets upper permission ceiling on the identity side |
+| **Guardrail** *(Cannot grant alone)* | **RCP** / **VPC Endpoint Policy** | **Template B** *(Has `Principal`)* | Sets upper ceiling on the resource/network side (e.g., org-wide HTTPS-only S3) |
+
+---
+
+## 4. Policy Evaluation Precedence: 3 Tiers & The 4-Round Matrix
+
+Every time a Role calls an AWS API, IAM resolves all applicable policies in **3 strict precedence tiers** (highest to lowest):
+
+1. **Explicit Deny (Highest — Always Wins):** If **any** applicable policy (Identity, Resource, SCP, RCP, or Session Policy) matches `"Effect": "Deny"`, the request is immediately rejected—not even `AdministratorAccess` can override it.
+2. **Explicit Allow (Middle):** With no Explicit Deny and no blocking guardrail, an explicit `Allow` passes according to same-account or cross-account rules below.
+3. **Implicit Deny (Lowest — Default Fallback):** Every request starts denied by default. If nothing explicitly denies you *and* nothing explicitly allows you where required, AWS returns `IMPLICIT_DENY`.
+
+### Same-Account vs. Cross-Account Logic
+* **Same-Account Access = Union (OR Logic):** Inside the **same AWS account** (with no Explicit Deny or org guardrail), an `Allow` in **either** the Identity Policy **or** the Resource Policy is enough to succeed. *(Exception: `:root` delegation in an IAM Role Trust Policy requires both sides, as proven in EP02.)*
+* **Cross-Account Access = Intersection (AND Logic):** When Account A's Role accesses Account B's S3 bucket, **both** Account A's Identity Policy **and** Account B's Bucket Policy must allow the action (excluding public/anonymous buckets).
+
+### Preview of Our Two-Role Side-by-Side Collision Lab
+
+In Section 5, we will test **`AppBackendRole`** and **`QARole`** side by side against the same S3 file (`secret.txt`) across 4 rounds:
+
+| Lab Round | `AppBackendRole` Identity Policy | `QARole` Identity Policy | S3 Bucket Resource Policy | `AppBackendRole` Result | `QARole` Result | Concept Proven |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Round 1** | *(None)* | *(None)* | *(None)* | **IMPLICIT DENY** | **IMPLICIT DENY** | Default deny |
+| **Round 2** | `Allow` *(Managed Policy)* | *(None)* | *(None)* | **ALLOW** *(S3 + EC2)* | **IMPLICIT DENY** | Identity Policy + multi-service bundling |
+| **Round 3** | `Allow` *(Managed Policy)* | *(None)* | **`Deny` Backend / `Allow` QA** | **EXPLICIT DENY** | **ALLOW** | **Total Flip:** Explicit Deny beats Allow; same-account Resource Allow alone passes |
+| **Round 4** | `Allow` *(Managed Policy)* | `Allow` *(Same Managed Policy)* | *(Deleted)* | **ALLOW** | **ALLOW** | 1 Customer Managed Policy reused across N Roles |
+
+---
+
+## 5. Complete Hands-On Lab: Two-Role Policy Collision (`AppBackendRole` vs. `QARole`)
+
+> **Prerequisites (Continuing from EP02):**
+> * An admin CLI profile (`admin`, or swap in your MFA admin profile such as `admin-mfa`) in account `123456789012`.
+> * From EP02: IAM user `dev-test` (with `[dev-test]` in `~/.aws/credentials`), IAM Group `BackendTeam` (allowing `sts:AssumeRole` on `AppBackendRole`), and `AppBackendRole` (with `:root` Trust Policy).
+> * **Lab Shortcut Note:** In production, `BackendTeam` and `QATeam` hold different engineers. In this single-laptop lab, we add `dev-test` to **both** `BackendTeam` and `QATeam` so you can effortlessly switch between `--profile backend-role` and `--profile qa-role` from the same terminal.
+> * Commands below use Bash syntax (Linux / macOS / WSL / Git Bash). Replace `123456789012` with your own AWS Account ID.
+
+### Step 0: Set Up the Second Role (`QARole`), `QATeam`, Profiles & Test S3 Bucket
+
+First, clear any leftover session variables, set your lab variables, and make sure `AppBackendRole` starts with a clean slate (no leftover EP02 S3 or revoke policies):
+
+```bash
+unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE
+
+ACCOUNT_ID="123456789012"
+REGION="us-east-1"
+BUCKET="ep03-policy-lab-${ACCOUNT_ID}"
+ADMIN_PROFILE="admin"
+
+BACKEND_ROLE="AppBackendRole"
+QA_ROLE="QARole"
+BACKEND_ROLE_ARN="arn:aws:iam::${ACCOUNT_ID}:role/${BACKEND_ROLE}"
+QA_ROLE_ARN="arn:aws:iam::${ACCOUNT_ID}:role/${QA_ROLE}"
+POLICY_NAME="AppSharedS3ReadPolicy"
+POLICY_ARN="arn:aws:iam::${ACCOUNT_ID}:policy/${POLICY_NAME}"
+
+# Ensure dev-test is in BackendTeam and AppBackendRole starts with zero permissions
+aws iam add-user-to-group --group-name BackendTeam --user-name dev-test --profile "${ADMIN_PROFILE}" 2>/dev/null || true
+aws iam detach-role-policy --role-name "${BACKEND_ROLE}" --policy-arn arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess --profile "${ADMIN_PROFILE}" 2>/dev/null || true
+aws iam delete-role-policy --role-name "${BACKEND_ROLE}" --policy-name AWSRevokeOlderSessions --profile "${ADMIN_PROFILE}" 2>/dev/null || true
+```
+
+Now create the second role **`QARole`** (same `:root` Trust Policy pattern as `AppBackendRole`) and its matching **`QATeam`** IAM Group:
+
+```bash
+cat <<EOF > qa-trust-policy.json
 {
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "AWSRevokeOlderSessions",
+      "Sid": "TrustAccountRootDelegation",
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": "arn:aws:iam::${ACCOUNT_ID}:root"
+      },
+      "Action": "sts:AssumeRole"
+    }
+  ]
+}
+EOF
+
+aws iam create-role \
+  --role-name "${QA_ROLE}" \
+  --assume-role-policy-document file://qa-trust-policy.json \
+  --description "EP03 comparison role for QA/Audit policy collision testing" \
+  --profile "${ADMIN_PROFILE}"
+
+cat <<EOF > qa-assume-policy.json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowAssumeQARole",
+      "Effect": "Allow",
+      "Action": "sts:AssumeRole",
+      "Resource": "${QA_ROLE_ARN}"
+    }
+  ]
+}
+EOF
+
+aws iam create-group --group-name QATeam --profile "${ADMIN_PROFILE}"
+aws iam put-group-policy \
+  --group-name QATeam \
+  --policy-name AllowAssumeQARole \
+  --policy-document file://qa-assume-policy.json \
+  --profile "${ADMIN_PROFILE}"
+aws iam add-user-to-group --group-name QATeam --user-name dev-test --profile "${ADMIN_PROFILE}"
+```
+
+Configure two auto-assuming CLI profiles (`backend-role` and `qa-role`) in `~/.aws/config` and verify both identities switch cleanly:
+
+```bash
+aws configure set source_profile dev-test --profile backend-role
+aws configure set role_arn "${BACKEND_ROLE_ARN}" --profile backend-role
+aws configure set region "${REGION}" --profile backend-role
+
+aws configure set source_profile dev-test --profile qa-role
+aws configure set role_arn "${QA_ROLE_ARN}" --profile qa-role
+aws configure set region "${REGION}" --profile qa-role
+
+# (Optional: if you enforce MFA on dev-test's roles, also run:
+# aws configure set mfa_serial arn:aws:iam::${ACCOUNT_ID}:mfa/dev-test-phone --profile backend-role
+# aws configure set mfa_serial arn:aws:iam::${ACCOUNT_ID}:mfa/dev-test-phone --profile qa-role)
+
+sleep 10
+
+aws sts get-caller-identity --profile backend-role
+aws sts get-caller-identity --profile qa-role
+```
+
+*Verify:* The first call prints `assumed-role/AppBackendRole/...` and the second prints `assumed-role/QARole/...`.
+
+Finally, create the test S3 bucket and upload `secret.txt`:
+
+```bash
+aws s3 mb "s3://${BUCKET}" --region "${REGION}" --profile "${ADMIN_PROFILE}"
+echo "prod-db-endpoint=orders-db.internal" > secret.txt
+aws s3 cp secret.txt "s3://${BUCKET}/secret.txt" --profile "${ADMIN_PROFILE}"
+```
+
+> **Why we test with `aws s3api get-object` (not `aws s3 ls` or `aws s3 cp`):**
+> * `aws s3 ls` (without a bucket name) calls account-level `s3:ListAllMyBuckets`, which **bypasses** individual S3 Bucket Policies.
+> * `aws s3 cp` calls `HeadObject` first and only prints a generic `403 Forbidden`. Calling `aws s3api get-object` directly prints the **full AWS AccessDenied reason** (showing Implicit Deny vs. Resource-based Explicit Deny).
+
+---
+
+### Round 1: Baseline (Zero Identity Policy + Zero Resource Policy) → Both `IMPLICIT DENY`
+
+Neither `AppBackendRole` nor `QARole` has any business permissions attached, and the bucket has no Bucket Policy:
+
+```bash
+echo "=== Round 1: AppBackendRole ==="
+aws s3api get-object --bucket "${BUCKET}" --key secret.txt downloaded-backend.txt --profile backend-role
+
+echo "=== Round 1: QARole ==="
+aws s3api get-object --bucket "${BUCKET}" --key secret.txt downloaded-qa.txt --profile qa-role
+```
+
+**Expected Output (both roles fail identically):**
+```text
+An error occurred (AccessDenied) when calling the GetObject operation: User: arn:aws:sts::123456789012:assumed-role/AppBackendRole/... is not authorized to perform: s3:GetObject on resource: "arn:aws:s3:::ep03-policy-lab-123456789012/secret.txt" because no identity-based policy allows the s3:GetObject action
+```
+
+*(Note: IAM evaluates attached policies server-side on every API call—you do **not** need to clear `~/.aws/cli/cache/` between rounds; just wait ~10 seconds after IAM policy edits for propagation.)*
+
+---
+
+### Round 2: Identity-Based Policy Only (Customer Managed Policy Bundling S3 + EC2)
+
+Create **one Customer Managed Policy** (`AppSharedS3ReadPolicy` — **Template A, no `Principal`**). Notice how a single Managed Policy cleanly bundles **two different AWS services** in separate Statements—keeping S3 tightly scoped to our lab bucket while allowing read-only EC2 region discovery:
+
+```bash
+cat <<EOF > app-shared-s3-read-policy.json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowLabBucketObjectRead",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject"
+      ],
+      "Resource": "arn:aws:s3:::${BUCKET}/*"
+    },
+    {
+      "Sid": "AllowEC2DescribeRegions",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:DescribeRegions"
+      ],
+      "Resource": "*"
+    }
+  ]
+}
+EOF
+
+aws iam create-policy \
+  --policy-name "${POLICY_NAME}" \
+  --policy-document file://app-shared-s3-read-policy.json \
+  --description "Least-privilege S3 lab bucket read + EC2 describe regions" \
+  --profile "${ADMIN_PROFILE}"
+
+# Attach ONLY to AppBackendRole (leave QARole with ZERO identity permissions)
+aws iam attach-role-policy \
+  --role-name "${BACKEND_ROLE}" \
+  --policy-arn "${POLICY_ARN}" \
+  --profile "${ADMIN_PROFILE}"
+
+sleep 10
+```
+
+Now run the side-by-side test for both roles (plus an EC2 check on `AppBackendRole`):
+
+```bash
+echo "=== Round 2: AppBackendRole (S3) ==="
+aws s3api get-object --bucket "${BUCKET}" --key secret.txt downloaded-backend.txt --profile backend-role && cat downloaded-backend.txt
+
+echo "=== Round 2: AppBackendRole (EC2 from the SAME Managed Policy) ==="
+aws ec2 describe-regions --region "${REGION}" --query 'Regions[0].RegionName' --profile backend-role
+
+echo "=== Round 2: QARole (S3) ==="
+aws s3api get-object --bucket "${BUCKET}" --key secret.txt downloaded-qa.txt --profile qa-role
+```
+
+**Expected Output:**
+* **`AppBackendRole` (S3):** **SUCCEEDS** → prints `prod-db-endpoint=orders-db.internal`.
+* **`AppBackendRole` (EC2):** **SUCCEEDS** → prints a region name (e.g., `"eu-north-1"`), proving one Managed Policy handles multiple services.
+* **`QARole` (S3):** **`AccessDenied`** (`IMPLICIT DENY` — zero permissions attached).
+
+---
+
+### Round 3 (The Plot Twist): One Resource-Based Policy Flips BOTH Roles at Once!
+
+Keep `AppBackendRole` holding its Identity `Allow`, and keep `QARole` with **zero** Identity permissions.
+
+Now attach **one S3 Bucket Policy** (**Template B — requires `Principal`**) directly to the bucket with two opposing statements:
+1. **`DenyBackendRoleRead`**: Explicitly **Denies** `AppBackendRole`.
+2. **`AllowQARoleRead`**: Explicitly **Allows** `QARole`.
+
+```bash
+cat <<EOF > bucket-flip-policy.json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "DenyBackendRoleRead",
       "Effect": "Deny",
-      "Action": "*",
-      "Resource": "*",
-      "Condition": {
-        "DateLessThan": {
-          "aws:TokenIssueTime": "2026-12-25T12:00:00Z"
+      "Principal": {
+        "AWS": "${BACKEND_ROLE_ARN}"
+      },
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::${BUCKET}/*"
+    },
+    {
+      "Sid": "AllowQARoleRead",
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": "${QA_ROLE_ARN}"
+      },
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::${BUCKET}/*"
+    }
+  ]
+}
+EOF
+
+aws s3api put-bucket-policy \
+  --bucket "${BUCKET}" \
+  --policy file://bucket-flip-policy.json \
+  --profile "${ADMIN_PROFILE}"
+
+sleep 5
+```
+
+Re-run the **exact same** `s3api get-object` commands side by side:
+
+```bash
+echo "=== Round 3: AppBackendRole (Has Identity Allow, Hit by Resource Deny) ==="
+aws s3api get-object --bucket "${BUCKET}" --key secret.txt downloaded-backend.txt --profile backend-role
+
+echo "=== Round 3: QARole (Zero Identity Policy, Granted by Resource Allow) ==="
+aws s3api get-object --bucket "${BUCKET}" --key secret.txt downloaded-qa.txt --profile qa-role && cat downloaded-qa.txt
+```
+
+**Expected Output — Complete Outcome Flip:**
+* **`AppBackendRole` → `EXPLICIT DENY`!**
+  ```text
+  An error occurred (AccessDenied) when calling the GetObject operation: User: arn:aws:sts::123456789012:assumed-role/AppBackendRole/... is not authorized to perform: s3:GetObject on resource: "arn:aws:s3:::ep03-policy-lab-123456789012/secret.txt" with an explicit deny in a resource-based policy
+  ```
+  Even though `AppBackendRole` still holds `AppSharedS3ReadPolicy` (`Allow`), the S3 Bucket Policy's **Explicit Deny overrides every Allow**.
+* **`QARole` → `ALLOW`!**
+  ```text
+  prod-db-endpoint=orders-db.internal
+  ```
+  Even though `QARole` has **zero** Identity-based permissions attached, it reads `secret.txt` immediately—proving **same-account Union (OR logic)** between Identity and Resource policies!
+
+---
+
+### Round 4: Production Pattern — Reusing One Managed Policy Across Both Roles
+
+In day-to-day production, managing per-role `Allow` rules inside dozens of S3 Bucket Policies becomes hard to audit. Let's switch back to the clean production default: remove the Bucket Policy and attach our **exact same `AppSharedS3ReadPolicy`** to `QARole` as well:
+
+```bash
+aws s3api delete-bucket-policy \
+  --bucket "${BUCKET}" \
+  --profile "${ADMIN_PROFILE}"
+
+aws iam attach-role-policy \
+  --role-name "${QA_ROLE}" \
+  --policy-arn "${POLICY_ARN}" \
+  --profile "${ADMIN_PROFILE}"
+
+sleep 10
+
+echo "=== Round 4: AppBackendRole ==="
+aws s3api get-object --bucket "${BUCKET}" --key secret.txt downloaded-backend.txt --profile backend-role && cat downloaded-backend.txt
+
+echo "=== Round 4: QARole ==="
+aws s3api get-object --bucket "${BUCKET}" --key secret.txt downloaded-qa.txt --profile qa-role && cat downloaded-qa.txt
+```
+
+**Expected Output:** **Both `AppBackendRole` and `QARole` SUCCEED.** One Customer Managed Policy now governs both roles centrally—edit that single policy later, and both roles update together.
+
+---
+
+## 6. Pro Troubleshooting: Debugging `AccessDenied` in 5 Seconds
+
+In real accounts with dozens of Identity Policies, Trust Policies, Bucket Policies, and SCPs, never guess which side blocked you. When an AWS CLI error prints an **`authorization id`** at the end (for example, `...authorization id: 7low8tpxp15g3d1wim2t53sn8`), inspect the exact evaluation snapshot with **IAM Access Troubleshooter**:
+
+```bash
+# Match --region to the region in the error URL (IAM / global STS uses us-east-1)
+aws iam-toolbox get-request-authorization-details \
+  --region us-east-1 \
+  --authorization-id <PASTE_AUTHORIZATION_ID> \
+  --profile "${ADMIN_PROFILE}"
+```
+
+### The 2-Way Reading Rule (Top-Down vs. Bottom-Up)
+
+The JSON output splits cleanly into two halves:
+* **Top half (`evaluations`):** The scoreboard—shows `evaluatedEffect` (`EXPLICIT_DENY` or `IMPLICIT_DENY`) and every policy that matched (`matchedPolicies`).
+* **Bottom half (`policies`):** The directory—maps each `uri` (like `inline:77d41196...`) to its type (`IDENTITY_BASED_POLICY`, `RESOURCE_BASED_POLICY`, `SERVICE_CONTROL_POLICY`, `RESOURCE_CONTROL_POLICY`).
+
+| If `evaluatedEffect` is... | Reading Direction | How to Pinpoint the Culprit |
+| :--- | :--- | :--- |
+| **`EXPLICIT_DENY`** | **Top-Down** | Find the statement marked `"evaluatedEffect": "DENY"` inside `matchedPolicies` at the top, grab its `uri` and `sid`, and look up which policy it is in `policies` below. |
+| **`IMPLICIT_DENY`** | **Bottom-Up** | Check each required policy category in `policies` at the bottom (e.g., `IDENTITY_BASED_POLICY` vs. `RESOURCE_BASED_POLICY`) and verify whether it appears with an `ALLOW` in `matchedPolicies` above. Whichever required category is missing completely is the side that failed to match. |
+
+**Real Example (Catching a Broken Trust Policy via Bottom-Up Check):**
+
+```json
+{
+  "evaluations": [
+    {
+      "action": "sts:AssumeRole",
+      "evaluatedEffect": "IMPLICIT_DENY",
+      "matchedPolicies": [
+        {
+          "uri": "inline:77d41196029288f7",
+          "matchedStatements": [
+            { "sid": "AllowAssumeAppBackendRole", "evaluatedEffect": "ALLOW" }
+          ]
         }
-      }
+      ]
+    }
+  ],
+  "policies": [
+    {
+      "type": "IDENTITY_BASED_POLICY",
+      "uri": "inline:77d41196029288f7"
+    },
+    {
+      "type": "RESOURCE_BASED_POLICY",
+      "uri": "inline:12e74316d91c66dc",
+      "attachedTo": [{ "arn": "arn:aws:iam::123456789012:role/AppBackendRole" }]
     }
   ]
 }
 ```
 
-The moment this policy lands, `dev-test`'s old `ASIA...` token hits `AccessDenied`—even though `AppBackendRole` still has `AmazonS3ReadOnlyAccess` attached. Meanwhile, active teammates still in `BackendTeam` simply re-run `sts:AssumeRole` to get a fresh token stamped after the cutoff time and keep working.
-
-That raises the core question for Episode 03: **How are AWS IAM policies structured, and how does AWS decide who wins when multiple policies collide—especially between Identity-based (Permissions) Policies and Resource-based Policies?**
-
----
-
-## 2. The Core Mental Model: The Universal Binary Rule
-
-AWS IAM policy terminology can feel overwhelming at first: *Bucket Policies, Trust Policies, Managed Policies, Inline Policies, Permissions Boundaries, Session Policies, and Service Control Policies (SCPs)*.
-
-Beneath the labels, every single AWS IAM JSON policy obeys one strict structural rule:
-
-> **The Universal Binary Rule:**  
-> A policy statement either **MUST have a `"Principal"`** (because it is attached to a resource or a role's front door), or it **must NOT have a `"Principal"`** (because it attaches to an identity, session, or org guardrail).
-
-```text
-                               AWS IAM JSON POLICIES
-                                         │
-                 ┌───────────────────────┴───────────────────────┐
-                 ▼                                               ▼
-     RESOURCE-SIDE ARCHETYPE                         IDENTITY-SIDE ARCHETYPE
-    [ MUST have "Principal" ]                       [ NO "Principal" allowed ]
-                 │                                               │
-   Attached to the RESOURCE / DOOR                 Attached to the CALLER / IDENTITY
-   Answers: "WHO is allowed in?"                   Answers: "WHAT can this caller do?"
-                 │                                               │
-   ├── IAM Role Trust Policy                       ├── Permissions Policy (Managed/Inline)
-   └── Resource Policy (S3, KMS, SQS, etc.)        ├── Session Policy (STS AssumeRole)
-                                                   ├── Permissions Boundary
-                                                   └── Service Control Policy (SCP)
-```
-
-* **Resource-side (`"Principal"` is mandatory):** When a policy sits directly on a resource (an S3 bucket, an SQS queue, or the "front door" of an IAM Role), AWS does not know who is knocking—you must explicitly specify who is allowed or denied.
-* **Identity-side (`"Principal"` is forbidden):** When a policy attaches to an IAM user, group, or role, the caller's identity is already established by context. Including `"Principal"` triggers a `MalformedPolicyDocument` validation error.
-
-> **Aha! Moment from EP01 & EP02:**  
-> An IAM Role's **Trust Policy** (`AssumeRolePolicyDocument`) is actually a **Resource-based Policy** attached to the role itself. That is why it has a `"Principal"` block—the role is the resource being protected, and `sts:AssumeRole` is the action.
-
-### 2.1 Structural Policy Matrix (All 6 AWS Policy Types)
-
-| Structural Group | Policy Name | Where It Attaches | What It Does |
-| :--- | :--- | :--- | :--- |
-| **Must Have `"Principal"`**<br>*(Resource-based)* | **Trust Policy** | An IAM Role (`AssumeRolePolicyDocument`) | Controls **who** can call `sts:AssumeRole` (or federated STS APIs) to assume that role. |
-| **Must Have `"Principal"`**<br>*(Resource-based)* | **Resource Policy** | S3 Bucket, KMS Key, SQS Queue, SNS Topic, Secrets Manager, Lambda, etc. | Controls **who** can interact with that specific resource directly *(always inline, never managed)*. |
-| **No `"Principal"`**<br>*(Identity / Guardrail)* | **Permissions Policy** | An IAM User, IAM Group, or IAM Role | Grants **what** actions that identity is permitted to perform *(AWS Managed, Customer Managed, or Inline)*. |
-| **No `"Principal"`**<br>*(Identity / Guardrail)* | **Session Policy** | Passed dynamically via `aws sts assume-role --policy` | Temporarily down-scopes a role's permissions for a single STS session *(intersection filter)*. |
-| **No `"Principal"`**<br>*(Identity / Guardrail)* | **Permissions Boundary** | An IAM User or IAM Role | Sets the **maximum permission ceiling** that the identity can never exceed. |
-| **No `"Principal"`**<br>*(Identity / Guardrail)* | **Service Control Policy (SCP)** | An AWS Organization Root, OU, or Account | Sets hard, account-wide guardrails for all IAM users and roles across an AWS account. |
-
-### 2.2 Field-by-Field Cheat Sheet & the `"Resource"` Nuance
-
-When authoring JSON policies quickly, remember the exact required elements for the three everyday policy types:
-
-| Policy Type | Attached To | Required Fields (besides `"Effect"`) | Think of It As... |
-| :--- | :--- | :--- | :--- |
-| **1. Trust Policy** *(special resource policy)* | **IAM Role only** | `"Principal"` + `"Action"` *(**NO `"Resource"`** — the role itself is implicitly the resource)* | *"Who can enter this Role?"* |
-| **2. Permissions Policy** *(identity-based)* | **User, Group, or Role** | `"Action"` + `"Resource"` *(**NO `"Principal"`** — the attached identity is implicitly the caller)* | *"What can this identity do?"* |
-| **3. Resource-Based Policy** *(S3, SQS, KMS, SNS, Lambda, etc.)* | **The AWS Resource itself** | `"Principal"` + `"Action"` + `"Resource"` | *"Who can touch this resource?"* |
-
-> **Key Edge Cases to Remember:**
-> 1. **Optional `"Condition"`:** All three policy types accept a `"Condition"` block (e.g., require MFA, restrict by `aws:SourceIp`, check `aws:PrincipalOrgID`, or revoke via `aws:TokenIssueTime`).
-> 2. **`"Resource"` Differences:**
->    * **Trust Policy:** AWS **forbids** `"Resource"` in the JSON—omit it completely.
->    * **S3 Bucket Policy:** Bucket-level actions (`s3:ListBucket`) target the bucket ARN (`arn:aws:s3:::bucket-name`), whereas object-level actions (`s3:GetObject`) target the object ARN (`arn:aws:s3:::bucket-name/*`).
->    * **KMS Key Policy / SQS / SNS:** Still requires `"Resource"`—often `"*"` for KMS (meaning *"this KMS key itself"*), or the queue/topic ARN for SQS/SNS.
+* `inline:77d41196029288f7` (`IDENTITY_BASED_POLICY`) appears in `matchedPolicies` with `ALLOW` → Group policy passed.
+* `inline:12e74316d91c66dc` (`RESOURCE_BASED_POLICY` on `AppBackendRole`) is **missing** from `matchedPolicies` → the Role's **Trust Policy** failed to match. Case closed in 5 seconds.
 
 ---
 
-## 3. Identity-Based vs. Resource-Based Policies in Detail
+## 7. Production Decision Guide: When to Use Which
 
-Most day-to-day access control comes down to two policy families sitting on opposite sides of an API request:
-
-```text
-+----------------------------------+         +----------------------------------+
-|    IDENTITY-BASED POLICY         |         |     RESOURCE-BASED POLICY        |
-|    (Permissions Policy)          |         |     (S3 Bucket / Trust Policy)   |
-|                                  |         |                                  |
-| Attached to: User, Group, Role   | ------> | Attached to: S3, Role, KMS, SQS  |
-| Answers: "What can I do?"        | Request | Answers: "Who can touch me?"     |
-| Has Principal field? NO          |         | Has Principal field? YES         |
-+----------------------------------+         +----------------------------------+
-```
-
-| Feature | Identity-Based (Permissions) Policy | Resource-Based Policy |
+| Production Use Case | Recommended Policy | Why? |
 | :--- | :--- | :--- |
-| **Attached to** | IAM Users, Groups, or Roles | AWS Resources (S3 Buckets, IAM Roles, KMS Keys, SQS Queues, SNS Topics, Lambda Functions) |
-| **Core question** | *"What actions can this identity perform on which resources?"* | *"Which principals are allowed to access this resource?"* |
-| **`Principal` element** | **Not allowed** (the attached identity *is* the principal) | **Required** (must explicitly specify who is allowed or denied) |
-| **Inline vs. Managed** | Supports AWS Managed, Customer Managed, and Inline policies | Always **inline** on the resource itself |
-| **Cross-account access** | Alone, cannot grant access to another account's resource | Can grant direct cross-account access (no `AssumeRole` needed for supported services like S3/SQS) |
+| **Day-to-day team & app permissions** *(90% of rules)* | **Customer Managed Policy** *(Identity-based, on Roles)* | Centralized inside IAM, reusable across multiple Roles, versioned, easy to audit. |
+| **Resource-level security guardrails** *(e.g., HTTPS-only, block unencrypted uploads)* | **Resource-based Policy** *(Explicit Deny on S3/KMS)* | Protects the bucket regardless of how many Roles exist or how broad their IAM permissions are. |
+| **Direct cross-account data sharing** *(S3, SQS, SNS, KMS)* | **Both** *(Identity + Resource Policy)* | Avoids `sts:AssumeRole` when Account A's workload just needs one shared bucket in Account B. |
+| **AWS services pushing logs/events** *(CloudTrail, ALB logs, S3 → Lambda)* | **Resource-based Policy** | Grants an AWS service principal (e.g., `cloudtrail.amazonaws.com`) permission to write to your resource. |
 
-### 3.1 Resource-Side Nuances: Deleted Role ARNs & Resource-Wide `Deny` Guardrails
+### Classic Production Snippet: Enforcing HTTPS-Only with Resource-Based Explicit Deny
 
-1. **The Deleted Role ARN Trap (Trust & Bucket Policies):**  
-   When you save a Trust Policy or Bucket Policy referencing a specific IAM Role ARN in `"Principal"`, AWS internally converts that ARN into the role's immutable Unique Principal ID (e.g., `AROA...`). If you delete and recreate the role with the exact same name, the new role gets a new `AROA...` ID and access **breaks** until you re-save the policy.
-
-2. **Resource-Wide `Deny` Guardrails (e.g., Enforce HTTPS Only):**  
-   A single `Deny` statement on an S3 bucket protects it from **every** caller—even administrators—regardless of how many IAM roles exist in the account:
+A textbook reason to keep an **Explicit Deny** directly on an S3 Bucket Policy is blocking unencrypted HTTP traffic for *everyone* (including admins):
 
 ```json
 {
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "EnforceTLSRequestsOnly",
+      "Sid": "DenyInsecureTransport",
       "Effect": "Deny",
       "Principal": "*",
       "Action": "s3:*",
       "Resource": [
-        "arn:aws:s3:::example-bucket-name",
-        "arn:aws:s3:::example-bucket-name/*"
+        "arn:aws:s3:::ep03-policy-lab-123456789012",
+        "arn:aws:s3:::ep03-policy-lab-123456789012/*"
       ],
       "Condition": {
         "Bool": {
@@ -180,391 +541,42 @@ Most day-to-day access control comes down to two policy families sitting on oppo
 }
 ```
 
-### 3.2 Identity-Side Nuances: Managed vs. Inline, Session Policies, Boundaries & SCPs
-
-#### Managed vs. Inline Permissions Policies
-Neither flavor allows a `"Principal"` key, but their lifecycle and operational models differ sharply:
-
-```text
-                           PERMISSIONS POLICIES
-                                    │
-           ┌────────────────────────┴────────────────────────┐
-           ▼                                                 ▼
-    MANAGED POLICIES                                  INLINE POLICIES
- • Standalone first-class IAM object               • Embedded directly in identity
- • Possesses unique ARN                            • No independent ARN / lifecycle
- • Reusable across hundreds of roles/users         • 1-to-1 tight coupling
- • Supports version control & instant rollbacks    • Deleted automatically with entity
- • Attached via: `attach-role-policy`              • Injected via: `put-role-policy`
-```
-
-#### Session Policies, Permissions Boundaries & SCPs
-* **Session Policy:** Passed dynamically at runtime via `sts:AssumeRole --policy` to down-scope a single session via intersection:
-  $$\text{Effective Permissions} = \text{Identity Permissions} \cap \text{Session Policy}$$
-  ```bash
-  aws sts assume-role \
-    --role-arn "arn:aws:iam::123456789012:role/AppBackendRole" \
-    --role-session-name "batch-readonly-job" \
-    --policy '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::example-bucket-name/*"}]}'
-  ```
-* **Permissions Boundary:** Attached to an IAM user or role to cap the maximum permissions that identity can ever hold (even if a broader permissions policy is attached).
-* **Service Control Policy (SCP):** Attached at the AWS Organizations Root, OU, or Account level. SCPs never grant permissions; they cap the maximum effective permissions for all IAM entities in an account.
-
----
-
-## 4. Policy Evaluation Logic: Explicit Deny, Single-Account OR & Cross-Account AND
-
-When an IAM Role calls an AWS resource (such as an S3 bucket), AWS evaluates **all** applicable policies through this exact decision flow:
-
-```text
-                     [ Incoming API Request ]
-                                │
-                                ▼
-                   ┌───────────────────────────┐
-                   │  Is there an EXPLICIT     │── YES ──► [ REJECT / EXPLICIT DENY ]
-                   │  DENY in ANY policy?      │
-                   └───────────────────────────┘
-                                │ NO
-                                ▼
-                   ┌───────────────────────────┐
-                   │ Allowed by SCP, RCP &     │── NO ───► [ REJECT / IMPLICIT DENY ]
-                   │ Permissions Boundary?     │
-                   └───────────────────────────┘
-                                │ YES
-                                ▼
-                   ┌───────────────────────────┐
-                   │    Is this Cross-Account? │
-                   └───────────────────────────┘
-                     │                       │
-               YES   │                       │  NO (Single Account)
-                     ▼                       ▼
-       ┌────────────────────────┐  ┌────────────────────────┐
-       │ Requires ALLOW in:     │  │ Requires ALLOW in:     │
-       │ 1. Caller Identity Pol │  │ 1. Caller Identity Pol │
-       │          AND           │  │           OR           │
-       │ 2. Resource Policy     │  │ 2. Resource Policy     │
-       └────────────────────────┘  └────────────────────────┘
-                     │                       │
-                     ▼                       ▼
-            [ ALLOW REQUEST ]       [ ALLOW REQUEST ]
-```
-
-Memorize these four core rules:
-
-1. **Default Deny (Implicit Deny):** Every request starts as denied by default.
-2. **Explicit Deny ALWAYS Wins:** If **any** applicable policy (Identity-based, Resource-based, SCP, RCP, or Session Policy) contains a matching `"Effect": "Deny"`, the request is rejected immediately—no `Allow` anywhere (not even `AdministratorAccess`) can override it.
-3. **Same-Account Access = Union (OR Logic):** For standard resources like S3 inside the **same AWS account** (assuming no Explicit Deny or org guardrail), an `Allow` in **either** the Identity Policy **or** the Resource Policy grants access.
-   * *Note:* As shown in [EP02](/aws/iam/aws-iam-ep02-assume-role-root-vs-user-deep-dive/), an IAM Role Trust Policy using `:root` is a delegation exception—it delegates authority to the account's IAM policies, so the caller's Identity Policy must also allow `sts:AssumeRole`.
-4. **Cross-Account Access = Intersection (AND Logic):** When Account A's role accesses Account B's S3 bucket, **both** Account A's Identity Policy **and** Account B's Bucket Policy must allow the request (excluding public/anonymous bucket policies).
-
-| Scenario | Identity Policy (on Role) | Resource Policy (on S3 Bucket) | Final Result | Why? |
-| :--- | :--- | :--- | :--- | :--- |
-| **1. Standard setup** | `Allow s3:GetObject` | *(None)* | **ALLOW** | Same-account union (Identity allows) |
-| **2. Resource-only grant** | *(Zero S3 permissions)* | `Allow` this Role | **ALLOW** | Same-account union (Resource allows) |
-| **3. Explicit Deny collision** | `Allow s3:*` | `Deny` this Role | **EXPLICIT DENY** | Explicit Deny overrides every Allow |
-| **4. Cross-account (missing one side)** | `Allow s3:GetObject` | *(No Allow for Account A)* | **IMPLICIT DENY** | Cross-account requires BOTH sides |
-
----
-
-## 5. Hands-On Labs: Seeing Policies Collide (CLI)
-
-> **Prerequisites:** These labs continue from [EP02](/aws/iam/aws-iam-ep02-assume-role-root-vs-user-deep-dive/) using `dev-test`, `BackendTeam`, `AppBackendRole`, a `backend-role` CLI profile (auto-assuming `AppBackendRole`), and an admin profile (`admin`) in account `123456789012`. Replace `123456789012` and the S3 bucket name with your own values.
-
-### Lab 1: Emergency Session Revocation (`Explicit Deny` in Action)
-
-**Step 1.1 — Assume `AppBackendRole` as `dev-test` and export the temporary keys:**
-
-```bash
-# Run in Terminal A (dev-test)
-aws sts assume-role \
-  --role-arn arn:aws:iam::123456789012:role/AppBackendRole \
-  --role-session-name dev-test-session \
-  --profile dev-test
-```
-
-Export the returned `ASIA...` credentials in Terminal A and confirm S3 access works:
-
-```bash
-export AWS_ACCESS_KEY_ID="<PASTE_ASIA_KEY>"
-export AWS_SECRET_ACCESS_KEY="<PASTE_SECRET_KEY>"
-export AWS_SESSION_TOKEN="<PASTE_SESSION_TOKEN>"
-
-aws s3 ls
-# Output: Lists buckets normally
-```
-
-**Step 1.2 — Remove `dev-test` from `BackendTeam` and test again:**
-
-```bash
-# Run in Terminal B (admin)
-aws iam remove-user-from-group \
-  --group-name BackendTeam \
-  --user-name dev-test \
-  --profile admin
-```
-
-Back in **Terminal A**, run `aws s3 ls` again:
-
-```bash
-aws s3 ls
-# Still succeeds! Removing the user from the group did NOT kill the active ASIA... token.
-```
-
-**Step 1.3 — Revoke active sessions using `aws:TokenIssueTime`:**
-
-```bash
-# Run in Terminal B (admin) — ensure your system clock is synced to UTC
-CUTOFF_TIME=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-
-cat <<EOF > revoke-older-sessions.json
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Sid": "AWSRevokeOlderSessions",
-      "Effect": "Deny",
-      "Action": "*",
-      "Resource": "*",
-      "Condition": {
-        "DateLessThan": {
-          "aws:TokenIssueTime": "${CUTOFF_TIME}"
-        }
-      }
-    }
-  ]
-}
-EOF
-
-aws iam put-role-policy \
-  --role-name AppBackendRole \
-  --policy-name AWSRevokeOlderSessions \
-  --policy-document file://revoke-older-sessions.json \
-  --profile admin
-```
-
-Wait ~10 seconds for IAM propagation, then re-test in **Terminal A**:
-
-```bash
-aws s3 ls
-# Output: An error occurred (AccessDenied) when calling the ListBuckets operation: ... with an explicit deny in an identity-based policy
-```
-
-Clean up the revoke policy and clear Terminal A's temporary variables before Lab 2:
-
-```bash
-# Terminal B (admin)
-aws iam delete-role-policy \
-  --role-name AppBackendRole \
-  --policy-name AWSRevokeOlderSessions \
-  --profile admin
-
-# Terminal A
-unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
-```
-
----
-
-### Lab 2: Identity Policy vs. S3 Resource Policy Head-to-Head
-
-Create a test S3 bucket and upload a sample file:
-
-```bash
-BUCKET="ep03-policy-lab-123456789012"
-
-aws s3 mb "s3://${BUCKET}" --region us-east-1 --profile admin
-echo "secret-config=true" > secret.txt
-aws s3 cp secret.txt "s3://${BUCKET}/secret.txt" --profile admin
-```
-
-#### Scenario A: Zero Identity Permissions + Resource Policy `Allow` → **ALLOW**
-
-First, detach `AmazonS3ReadOnlyAccess` from `AppBackendRole` so the role has **zero** identity permissions:
-
-```bash
-aws iam detach-role-policy \
-  --role-name AppBackendRole \
-  --policy-arn arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess \
-  --profile admin
-```
-
-Now attach a **Resource-based Policy (Bucket Policy)** directly to the S3 bucket (using `aws s3api`, not `aws iam`) granting `AppBackendRole` read access:
-
-```bash
-cat <<EOF > bucket-allow.json
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Sid": "AllowAppBackendRoleRead",
-      "Effect": "Allow",
-      "Principal": {
-        "AWS": "arn:aws:iam::123456789012:role/AppBackendRole"
-      },
-      "Action": [
-        "s3:ListBucket",
-        "s3:GetObject"
-      ],
-      "Resource": [
-        "arn:aws:s3:::${BUCKET}",
-        "arn:aws:s3:::${BUCKET}/*"
-      ]
-    }
-  ]
-}
-EOF
-
-aws s3api put-bucket-policy \
-  --bucket "${BUCKET}" \
-  --policy file://bucket-allow.json \
-  --profile admin
-```
-
-Test using your `backend-role` CLI profile:
-
-```bash
-aws s3 ls "s3://${BUCKET}" --profile backend-role
-aws s3 cp "s3://${BUCKET}/secret.txt" - --profile backend-role
-# Output: secret-config=true  (SUCCEEDS via same-account OR logic even with ZERO identity permissions!)
-```
-
-#### Scenario B: Identity Policy `Allow` + Resource Policy `Explicit Deny` → **DENY**
-
-Now flip it: re-attach `AmazonS3ReadOnlyAccess` to `AppBackendRole`, but put an **Explicit Deny** on the S3 Bucket Policy:
-
-```bash
-aws iam attach-role-policy \
-  --role-name AppBackendRole \
-  --policy-arn arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess \
-  --profile admin
-
-cat <<EOF > bucket-deny.json
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Sid": "DenyAppBackendRoleRead",
-      "Effect": "Deny",
-      "Principal": {
-        "AWS": "arn:aws:iam::123456789012:role/AppBackendRole"
-      },
-      "Action": "s3:GetObject",
-      "Resource": "arn:aws:s3:::${BUCKET}/*"
-    }
-  ]
-}
-EOF
-
-aws s3api put-bucket-policy \
-  --bucket "${BUCKET}" \
-  --policy file://bucket-deny.json \
-  --profile admin
-```
-
-Re-test reading the file:
-
-```bash
-aws s3 cp "s3://${BUCKET}/secret.txt" - --profile backend-role
-# Output: fatal error: An error occurred (403) when calling the HeadObject operation: Forbidden
-```
-
-Even with `AmazonS3ReadOnlyAccess` attached to the role, the Bucket Policy's Explicit Deny overrides it immediately.
-
----
-
-## 6. Pro Troubleshooting: Debugging `AccessDenied` in 5 Seconds
-
-When an AWS CLI command fails with `AccessDenied`, do not guess whether it was an Identity Policy, a Trust Policy, an SCP, or a Bucket Policy. Check the end of the error message—AWS prints an **`authorization id`** (for example, `110e6t4lt0ty9s8wrttyi5zqe`).
-
-Query it directly from your terminal with your admin profile (match `--region` to the region in the error URL):
-
-```bash
-aws iam-toolbox get-request-authorization-details \
-  --region us-east-1 \
-  --authorization-id <PASTE_AUTHORIZATION_ID> \
-  --profile admin
-```
-
-Read the JSON output using this two-part rule:
-
-* **Top section (`evaluations`):** The scoreboard—shows `evaluatedEffect` (`EXPLICIT_DENY` or `IMPLICIT_DENY`) and `matchedPolicies`.
-* **Bottom section (`policies`):** The directory—maps each `uri` (such as `inline:77d41196...`) to its policy type (`IDENTITY_BASED_POLICY`, `RESOURCE_BASED_POLICY`, `SERVICE_CONTROL_POLICY`, or `RESOURCE_CONTROL_POLICY`) and attachment target.
-
-| If `evaluatedEffect` is... | How to find the culprit |
-| :--- | :--- |
-| **`EXPLICIT_DENY`** | **Read top-down:** Find the statement marked `"evaluatedEffect": "DENY"` in `matchedPolicies`, grab its `uri`, and look it up in `policies` below. |
-| **`IMPLICIT_DENY`** | **Read bottom-up:** Check which required policy category in `policies` (e.g., `IDENTITY_BASED_POLICY` or `RESOURCE_BASED_POLICY`) is completely missing an `ALLOW` in `matchedPolicies` above. |
-
----
-
-## 7. Equivalence & Production Decision Guide: When to Use Which
-
-### 7.1 Same-Account Equivalence (Resource Policy ↔ Permissions Policy)
-
-Within the **same AWS account**, an `Allow` Resource-Based Policy and an Identity-Based Permissions Policy produce the exact same effective access: removing the `"Principal"` block from the Bucket Policy and attaching it to the IAM Role yields identical behavior.
-
-**Option A — Resource Policy** *(attached to the S3 bucket, requires `"Principal"`)*:
-```json
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Sid": "AllowAppBackendRoleRead",
-      "Effect": "Allow",
-      "Principal": { "AWS": "arn:aws:iam::123456789012:role/AppBackendRole" },
-      "Action": ["s3:ListBucket", "s3:GetObject"],
-      "Resource": [
-        "arn:aws:s3:::ep03-policy-lab-123456789012",
-        "arn:aws:s3:::ep03-policy-lab-123456789012/*"
-      ]
-    }
-  ]
-}
-```
-
-**Option B — Permissions Policy** *(attached to `AppBackendRole`, **NO `"Principal"`**)*:
-```json
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Sid": "AllowAppBackendRoleRead",
-      "Effect": "Allow",
-      "Action": ["s3:ListBucket", "s3:GetObject"],
-      "Resource": [
-        "arn:aws:s3:::ep03-policy-lab-123456789012",
-        "arn:aws:s3:::ep03-policy-lab-123456789012/*"
-      ]
-    }
-  ]
-}
-```
-
-### 7.2 Production Decision Matrix
-
-| Use Case | Recommended Policy | Why? |
-| :--- | :--- | :--- |
-| **Day-to-day team & app permissions** (90% of rules) | **Identity-based Policy** (on IAM Roles / Groups) | Centralized in IAM—easy to answer *"What can `AppBackendRole` access?"* without auditing dozens of bucket policies. |
-| **Resource-level security guardrails** (enforce HTTPS-only via `aws:SecureTransport`, restrict to VPC Endpoint, block unencrypted uploads) | **Resource-based Policy** (e.g., S3 Bucket Policy) | Protects the resource regardless of how many roles exist or how broad their IAM permissions are. |
-| **Direct cross-account data sharing** (S3, SQS, SNS, KMS) | **Both** (Identity + Resource Policy) | Required by cross-account **AND** logic; avoids calling `sts:AssumeRole` when a workload only needs to read/write a shared bucket or queue. |
-| **AWS services writing to your resource** (CloudTrail → S3, ALB logs → S3, SNS → SQS) | **Resource-based Policy** | AWS service principals (e.g., `cloudtrail.amazonaws.com`) have no IAM user in your account to attach an Identity Policy to. |
-
 ---
 
 ## 8. Lab Cleanup
 
+Tear down all EP03 resources in reverse dependency order (remember: a Customer Managed Policy must be detached from **both** roles before `delete-policy` succeeds):
+
 ```bash
-aws s3 rm "s3://${BUCKET}/secret.txt" --profile admin
-aws s3 rb "s3://${BUCKET}" --profile admin
-rm -f revoke-older-sessions.json bucket-allow.json bucket-deny.json secret.txt
+# 1. Remove S3 bucket policy (if present), test object, and test bucket
+aws s3api delete-bucket-policy --bucket "${BUCKET}" --profile "${ADMIN_PROFILE}" 2>/dev/null || true
+aws s3 rm "s3://${BUCKET}/secret.txt" --profile "${ADMIN_PROFILE}"
+aws s3 rb "s3://${BUCKET}" --profile "${ADMIN_PROFILE}"
+
+# 2. Detach Customer Managed Policy from BOTH roles, then delete the policy
+aws iam detach-role-policy --role-name "${BACKEND_ROLE}" --policy-arn "${POLICY_ARN}" --profile "${ADMIN_PROFILE}"
+aws iam detach-role-policy --role-name "${QA_ROLE}" --policy-arn "${POLICY_ARN}" --profile "${ADMIN_PROFILE}"
+aws iam delete-policy --policy-arn "${POLICY_ARN}" --profile "${ADMIN_PROFILE}"
+
+# 3. Clean up QATeam and QARole created in EP03
+aws iam remove-user-from-group --group-name QATeam --user-name dev-test --profile "${ADMIN_PROFILE}"
+aws iam delete-group-policy --group-name QATeam --policy-name AllowAssumeQARole --profile "${ADMIN_PROFILE}"
+aws iam delete-group --group-name QATeam --profile "${ADMIN_PROFILE}"
+aws iam delete-role --role-name "${QA_ROLE}" --profile "${ADMIN_PROFILE}"
+
+# 4. Remove local temporary files
+rm -f qa-trust-policy.json qa-assume-policy.json app-shared-s3-read-policy.json \
+      bucket-flip-policy.json secret.txt downloaded-backend.txt downloaded-qa.txt
 ```
+
+*(This leaves your EP02 `AppBackendRole`, `BackendTeam`, and `dev-test` intact; remove `[profile qa-role]` from `~/.aws/config` once you finish the lab.)*
 
 ---
 
-## 9. Summary Checklist for Cloud Architects
+## 9. Summary for Certification Exams
 
-1. **Writing a policy for S3, KMS, SQS, or Role Trust?** Include `"Principal"`.
-2. **Writing an IAM Role Trust Policy specifically?** Include `"Principal"` and `"Action"`, and **omit `"Resource"`**.
-3. **Writing a policy for Users, Groups, Roles, Session Policies, Boundaries, or SCPs?** Exclude `"Principal"`.
-4. **Need reusability and version control?** Choose **Customer Managed Policies** over Inline Policies.
-5. **Need to stop an active compromised `ASIA...` session immediately?** Attach an `Explicit Deny` on `aws:TokenIssueTime`—removing the user from a group alone only blocks future `AssumeRole` calls.
-6. **Hit an unexpected `AccessDenied`?** Run `aws iam-toolbox get-request-authorization-details`—read top-down for `EXPLICIT_DENY`, bottom-up for `IMPLICIT_DENY`.
+1. **Two JSON Templates Rule Them All:** Identity-side policies (Permissions Policy, SCP, Permissions Boundary, Session Policy) omit `Principal`; Resource-side policies (S3 Bucket Policy, Role Trust Policy, KMS, RCP) require `Principal`.
+2. **IAM Groups vs. Managed Policies:** IAM Groups bundle **IAM Users only** (never Roles, never nested Groups). **Customer Managed Policies** bundle reusable, multi-service permissions and attach directly to Roles.
+3. **Explicit Deny Always Wins:** Precedence is strictly **Explicit Deny > Explicit Allow > Implicit Deny** across every policy layer.
+4. **Same-Account Union (OR) vs. Cross-Account Intersection (AND):** Inside one account, an `Allow` in *either* the Identity Policy or Resource Policy grants access (proven by `QARole` in Round 3). Across accounts, **both** sides must explicitly allow the call.
+5. **5-Second `AccessDenied` Triage:** Run `aws iam-toolbox get-request-authorization-details`—read **top-down** for `EXPLICIT_DENY`, and **bottom-up** (by required policy category) for `IMPLICIT_DENY`.

@@ -13,7 +13,7 @@ summary: "Episode 2 of the AWS IAM series: comparing ':root' vs ':user/name' in 
 
 ## Official Documentation & Series Links
 * **Previous Episode:** [AWS IAM EP01 | Under the Hood: Roles, Trust Policies & STS](/aws/iam/aws-iam-ep01-under-the-hood-roles-trust-policies-sts/)
-* **Next Episode:** [AWS IAM EP03 | Permissions Policy vs. Resource Policy, the Principal Binary Rule, Explicit Deny & Session Revocation](/aws/iam/aws-iam-ep03-permissions-vs-resource-policy-explicit-deny/)
+* **Next Episode:** [AWS IAM EP03 | Permissions Policy vs. Resource Policy: Two-Role Collision Lab, Managed Policies & 5-Second Debugging](/aws/iam/aws-iam-ep03-permissions-vs-resource-policy-explicit-deny/)
 * [AWS IAM Policy Reference: Policy Evaluation Logic](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_evaluation-logic.html)
 * [AWS IAM User Guide: IAM Role Trust Policies and Concepts](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_terms-and-concepts.html)
 * [AWS IAM JSON Policy Elements: Principal](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_elements_principal.html)
