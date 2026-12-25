@@ -1393,7 +1393,141 @@ aws iam list-role-policies --role-name AppBackendRole
 
 ---
 
-## 11. From This Lab to Modern Production
+## 11. Troubleshooting `AccessDenied` on `sts:AssumeRole` (`GetRequestAuthorizationDetails`)
+
+When `sts:AssumeRole` fails with `AccessDenied`, it is not always obvious *which* layer blocked the call: the caller's identity policy, the role's Trust Policy (resource-based policy), an explicit `Deny` (such as `AWSRevokeOlderSessions`), an SCP, or an RCP.
+
+Modern AWS CLI responses include an **authorization ID** and a direct IAM Console link to inspect the exact policy evaluation trace:
+
+```bash
+aws sts assume-role \
+  --role-arn arn:aws:iam::123456789012:role/AppBackendRole \
+  --role-session-name test-dev \
+  --profile dev-test
+```
+```text
+aws: [ERROR]: An error occurred (AccessDenied) when calling the AssumeRole operation:
+User: arn:aws:iam::123456789012:user/dev-test is not authorized to perform: sts:AssumeRole
+on resource: arn:aws:iam::123456789012:role/AppBackendRole.
+Go to https://us-east-1.console.aws.amazon.com/iam/home?region=us-east-1#/authorization-details/<AUTH_ID>
+for complete details, or call the GetRequestAuthorizationDetails API with the following authorization id: <AUTH_ID>
+```
+
+### Inspect the Exact Evaluation Trace from the CLI
+
+Using an admin profile, pass the returned `<AUTH_ID>` to `aws iam-toolbox get-request-authorization-details` (always specify the region shown in the error URL, e.g., `us-east-1`):
+
+```bash
+aws iam-toolbox get-request-authorization-details \
+  --region us-east-1 \
+  --authorization-id <AUTH_ID> \
+  --profile <ADMIN_PROFILE>
+```
+
+```json
+{
+    "evaluations": [
+        {
+            "action": "sts:AssumeRole",
+            "resource": "arn:aws:iam::123456789012:role/AppBackendRole",
+            "context": {},
+            "evaluatedEffect": "IMPLICIT_DENY",
+            "matchedPolicies": [
+                {
+                    "uri": "inline:77d41196029288f7",
+                    "matchedStatements": [
+                        {
+                            "sid": "AllowAssumeAppBackendRole",
+                            "evaluatedEffect": "ALLOW"
+                        }
+                    ]
+                },
+                {
+                    "uri": "arn:aws:organizations::aws:policy/resource_control_policy/p-RCPFullAWSAccess",
+                    "matchedStatements": [
+                        {
+                            "sid": "<Statement1>",
+                            "evaluatedEffect": "ALLOW"
+                        }
+                    ]
+                },
+                {
+                    "uri": "arn:aws:organizations::aws:policy/service_control_policy/p-FullAWSAccess",
+                    "matchedStatements": [
+                        {
+                            "sid": "<Statement1>",
+                            "evaluatedEffect": "ALLOW"
+                        }
+                    ]
+                }
+            ]
+        }
+    ],
+    "requestContext": {
+        "aws:UserName": "dev-test",
+        "aws:PrincipalARN": "arn:aws:iam::123456789012:user/dev-test",
+        "aws:UserId": "AIDAEXAMPLE1234567890",
+        "aws:PrincipalAccount": "123456789012",
+        "aws:SourceIp": "203.0.113.10",
+        "aws:RequestedRegion": "us-east-1",
+        "aws:SecureTransport": "true",
+        "sts:RoleSessionName": "test-dev"
+    },
+    "policies": [
+        {
+            "type": "IDENTITY_BASED_POLICY",
+            "inline": true,
+            "uri": "inline:77d41196029288f7",
+            "attachedTo": [
+                { "arn": "123456789012" }
+            ]
+        },
+        {
+            "type": "RESOURCE_BASED_POLICY",
+            "inline": true,
+            "uri": "inline:12e74316d91c66dc",
+            "attachedTo": [
+                { "arn": "arn:aws:iam::123456789012:role/AppBackendRole" }
+            ]
+        },
+        {
+            "type": "RESOURCE_CONTROL_POLICY",
+            "inline": false,
+            "uri": "arn:aws:organizations::aws:policy/resource_control_policy/p-RCPFullAWSAccess",
+            "attachedTo": [
+                { "arn": "arn:aws:organizations::111122223333:account/o-exampleorgid/123456789012" }
+            ]
+        },
+        {
+            "type": "SERVICE_CONTROL_POLICY",
+            "inline": false,
+            "uri": "arn:aws:organizations::aws:policy/service_control_policy/p-FullAWSAccess",
+            "attachedTo": [
+                { "arn": "arn:aws:organizations::111122223333:account/o-exampleorgid/123456789012" }
+            ]
+        }
+    ]
+}
+```
+
+### How to Read This Output in 10 Seconds
+
+1. **Check `evaluatedEffect`**:
+   * `IMPLICIT_DENY` means **no explicit `Deny` fired** — at least one required policy layer simply failed to match and return `ALLOW`.
+   * `EXPLICIT_DENY` means an explicit `Deny` statement actively blocked the request (e.g., `AWSRevokeOlderSessions`, an MFA Deny guardrail, or a restrictive SCP/RCP) and will appear directly inside `matchedPolicies`.
+2. **Compare `matchedPolicies` against `policies`**:
+   * In the output above, the caller's `IDENTITY_BASED_POLICY` (`AllowAssumeAppBackendRole`), the `SERVICE_CONTROL_POLICY` (`p-FullAWSAccess`), and the `RESOURCE_CONTROL_POLICY` (`p-RCPFullAWSAccess`) all matched with **`ALLOW`**.
+   * However, `RESOURCE_BASED_POLICY` (`inline:12e74316d91c66dc`, attached to `AppBackendRole` — i.e., the role's **Trust Policy**) is listed under `policies` as evaluated, **yet is completely missing from `matchedPolicies`**.
+3. **Root Cause & Immediate Fix**:
+   * Because `sts:AssumeRole` failed to get an `ALLOW` from the role's **Trust Policy**, the problem is **not** `dev-test`'s permissions or AWS Organizations — it is `AppBackendRole`'s Trust Policy (for example: naming a different user, an orphaned `AIDA...` ID after recreating `dev-test`, missing `:root`, or an unsatisfied `Condition` such as `aws:MultiFactorAuthPresent`).
+   * Inspect the Trust Policy immediately to spot the mismatch:
+   ```bash
+   aws iam get-role --role-name AppBackendRole --query 'Role.AssumeRolePolicyDocument'
+   ```
+
+---
+
+## 12. From This Lab to Modern Production
 
 Starting with `AKIA...` keys in this lab is like walking up to a hotel front desk with a metal key just to watch how the clerk issues an electronic keycard. Real-world production setups throw away the metal key and authenticate directly at the front desk:
 
@@ -1406,7 +1540,7 @@ Even as the front-door authentication method modernizes, **the same engine runs 
 
 ---
 
-## 12. Summary for Certification Exams
+## 13. Summary for Certification Exams
 
 1. **Same-Account Direct Resource Policy uses OR Logic (with caveats)**: When no explicit `Deny`, SCP, RCP, Permissions Boundary, or Session Policy blocks the call, a same-account Trust Policy that names a user directly allows `sts:AssumeRole` without a user identity policy.
 2. **Account Root (`:root`) Delegation requires AND Logic (Double-Lock)**: Specifying `:root` delegates authority to the account; the caller (or their IAM Group) **must** also have an identity policy allowing `sts:AssumeRole`. Pair `:root` with `Condition` guardrails (`aws:PrincipalArn`, `aws:PrincipalOrgID`, `sts:ExternalId`, MFA in separate IAM-user statements) in production.
