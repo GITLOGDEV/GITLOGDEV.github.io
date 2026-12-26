@@ -96,6 +96,29 @@ Notice how cleanly the AWS CLI commands mirror each other across the three ident
 
 *(When targeting an IAM User or Group instead of a Role, swap `role` for `user` or `group` in the CLI commands—the exact same pattern applies, e.g., `attach-user-policy`, `put-group-policy`, `delete-group-policy`.)*
 
+#### Policy Size Limits & Scaling Past 6,144 Characters
+
+Every Customer Managed Policy has a **fixed hard limit of 6,144 characters** (3× the Role Trust Policy default of 2,048 characters) and cannot be increased.
+
+*(Note: AWS IAM counts characters **excluding spaces, indentation, and newlines**, so formatting your JSON cleanly never wastes quota.)*
+
+| Policy Type | Character Limit (Excluding Whitespace) | Quota Increase Allowed? | Max Attached per Role |
+| :--- | :--- | :--- | :--- |
+| **Role Trust Policy** | Default **2,048** chars | **Yes** (up to **8,192** chars) | **1 only** *(cannot scale by attaching more)* |
+| **Customer Managed Policy** | **6,144** chars per policy | **No** *(fixed hard limit)* | Default **20** *(adjustable up to **25**)* |
+| **Inline Policy** | **10,240** chars combined on a Role *(5,120 for Group / 2,048 for User)* | **No** | Unlimited count, capped by the **10,240** total character limit |
+
+*(In 2026, AWS raised the default number of Managed Policies per Role from 10 to **20**, with quota increases available up to **25**.)*
+
+**What if bundling multiple services exceeds 6,144 characters?**
+Unlike a Trust Policy—where each Role has only one document—you never need to cram every permission into a single Managed Policy:
+
+* **Split by module across multiple Managed Policies (most common):** Put S3 + DynamoDB in `AppDataPolicy` and EC2 + CloudWatch in `AppOpsPolicy`, then attach both to `AppBackendRole`. With 20 policies per Role by default, you get **120,000+ characters** of effective capacity.
+* **Compact your JSON:** Combine actions sharing the same `Resource` into one `Statement`, use prefix wildcards (e.g., `ec2:Describe*`), and omit non-essential `Sid` values.
+* **Use tag-based access control (ABAC):** Instead of hardcoding dozens of bucket or resource ARNs, match resources dynamically with `aws:ResourceTag`—a few lines can replace thousands of characters.
+
+In practice, bundling a few services like S3 + EC2 usually takes only a few hundred to ~2,000 characters—well below 6,144; if it ever grows larger, just split it into a second Managed Policy and attach both.
+
 #### Customer Managed Policy Versioning & 1-Command Rollback
 
 Because Customer Managed Policies support up to **5 versions** (with one active default version), you never overwrite a policy blindly in production:
