@@ -313,17 +313,6 @@ Every time a Role calls an AWS API, IAM resolves all applicable policies in **3 
 * **Same-Account Access = Union (OR Logic):** Inside the **same AWS account** (with no Explicit Deny or org guardrail), an `Allow` in **either** the Identity Policy **or** the Resource Policy is enough to succeed. *(Exception: `:root` delegation in an IAM Role Trust Policy requires both sides, as proven in EP02.)*
 * **Cross-Account Access = Intersection (AND Logic):** When Account A's Role accesses Account B's S3 bucket, **both** Account A's Identity Policy **and** Account B's Bucket Policy must allow the action (excluding public/anonymous buckets).
 
-### Preview of Our Two-Role Side-by-Side Collision Lab
-
-In Section 5, we will test **`AppBackendRole`** and **`QARole`** side by side against the same S3 file (`secret.txt`) across 4 rounds:
-
-| Lab Round | `AppBackendRole` Identity Policy | `QARole` Identity Policy | S3 Bucket Resource Policy | `AppBackendRole` Result | `QARole` Result | Concept Proven |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Round 1** | *(None)* | *(None)* | *(None)* | **IMPLICIT DENY** | **IMPLICIT DENY** | Default deny |
-| **Round 2** | `Allow` *(Managed Policy)* | *(None)* | *(None)* | **ALLOW** *(S3 + EC2)* | **IMPLICIT DENY** | Identity Policy + multi-service bundling |
-| **Round 3** | `Allow` *(Managed Policy)* | *(None)* | **`Deny` Backend / `Allow` QA** | **EXPLICIT DENY** | **ALLOW** | **Total Flip:** Explicit Deny beats Allow; same-account Resource Allow alone passes |
-| **Round 4** | `Allow` *(Managed Policy)* | `Allow` *(Same Managed Policy)* | *(Deleted)* | **ALLOW** | **ALLOW** | 1 Customer Managed Policy reused across N Roles |
-
 ---
 
 ## 5. Complete Hands-On Lab: Two-Role Policy Collision (`AppBackendRole` vs. `QARole`)
