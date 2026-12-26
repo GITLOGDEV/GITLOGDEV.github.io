@@ -235,17 +235,48 @@ Remember: the three management options below apply **only to Family 1 (Identity-
 * **AWS Managed Policy (Fast Start, Broad Scope):** Pre-built and maintained by AWS (e.g., `AmazonS3ReadOnlyAccess`). Great for quick labs or standard read-only roles, but you cannot edit it and it often grants broader access than least privilege allows (for example, all buckets instead of one bucket).
 * **Inline Policy (Strict 1:1 Coupling):** Embedded directly inside a single Role with no reuse and no version history (overwrites directly)—if you delete the Role, the policy disappears with it. Reserve it strictly for role-specific lifecycle or emergency rules like `AWSRevokeOlderSessions`.
 
-#### CLI Lifecycle Symmetry: Adding vs. Removing Each Policy Type
+#### CLI Lifecycle Symmetry: Adding, Inspecting & Removing Each Policy Type
 
-Notice how cleanly the AWS CLI commands mirror each other across the three identity policy types:
+Notice how cleanly the AWS CLI commands mirror each other across the three identity policy types—including how you **list** and **read** their JSON documents (once attached to a Role, Customer Managed and AWS Managed Policies use the exact same inspection commands):
 
-| Policy Type | Steps to Add | Steps to Remove |
-| :--- | :--- | :--- |
-| **Customer Managed Policy** | **2 steps:** `create-policy` (save to the IAM policy repository) → `attach-role-policy` (attach to a Role) | **2 steps:** `detach-role-policy` from **every** attached Role → `delete-policy` |
-| **AWS Managed Policy** | **1 step:** Already built by AWS — run `attach-role-policy` directly | **1 step:** Run `detach-role-policy` directly *(AWS Managed Policies themselves cannot be deleted)* |
-| **Inline Policy** | **1 step:** Not stored in the repository — embed directly with `put-role-policy` | **1 step:** Remove directly with `delete-role-policy` |
+| Policy Type | Steps to Add | Steps to List & Read JSON | Steps to Remove |
+| :--- | :--- | :--- | :--- |
+| **Customer Managed Policy** | **2 steps:** `create-policy` → `attach-role-policy` | **List:** `list-attached-role-policies`<br>**Read JSON (2 steps):** `get-policy` *(find `DefaultVersionId`)* → `get-policy-version` | **2 steps:** `detach-role-policy` from **every** attached Role → `delete-policy` |
+| **AWS Managed Policy** | **1 step:** `attach-role-policy` *(already built by AWS)* | **List:** `list-attached-role-policies`<br>**Read JSON (2 steps):** `get-policy` → `get-policy-version` | **1 step:** `detach-role-policy` *(AWS Managed Policies themselves cannot be deleted)* |
+| **Inline Policy** | **1 step:** `put-role-policy` *(embedded directly on Role)* | **List:** `list-role-policies` *(no `attached`)*<br>**Read JSON (1 step):** `get-role-policy` | **1 step:** `delete-role-policy` |
 
-*(When targeting an IAM User or Group instead of a Role, swap `role` for `user` or `group` in the CLI commands—the exact same pattern applies, e.g., `attach-user-policy`, `put-group-policy`, `delete-group-policy`.)*
+**Inspecting Policies on `AppBackendRole` (Managed vs. Inline):**
+
+```bash
+# 1. Managed Policies (Customer + AWS Managed): list -> get default version -> read JSON
+aws iam list-attached-role-policies \
+  --role-name AppBackendRole \
+  --profile admin
+
+aws iam get-policy \
+  --policy-arn arn:aws:iam::123456789012:policy/AppSharedS3ReadPolicy \
+  --profile admin
+
+aws iam get-policy-version \
+  --policy-arn arn:aws:iam::123456789012:policy/AppSharedS3ReadPolicy \
+  --version-id v1 \
+  --profile admin
+
+# 2. Inline Policies: list -> read JSON in 1 step (no version ID)
+aws iam list-role-policies \
+  --role-name AppBackendRole \
+  --profile admin
+
+aws iam get-role-policy \
+  --role-name AppBackendRole \
+  --policy-name AWSRevokeOlderSessions \
+  --profile admin
+```
+
+**3 CLI Gotchas That Trip People Up:**
+* **`attached` vs. no `attached`:** Any command with **`attached`** (`list-attached-role-policies`) queries **Managed Policies** only; without **`attached`** (`list-role-policies`) queries **Inline Policies** only. Neither command shows the other—run **both** when auditing a Role's full permissions.
+* **Why Managed Policies take 1 extra step to read JSON:** Managed Policies are versioned (`v1`, `v2`, …), so you first call `get-policy` to find `DefaultVersionId`, then `get-policy-version` to fetch that version's JSON. Inline Policies have no versions, so `get-role-policy` returns the JSON directly.
+* **Account-wide lookup & User/Group swap:** To list all Customer Managed Policies in your account repository (independent of any Role), run `aws iam list-policies --scope Local`. When targeting a User or Group instead of a Role, swap `role` for `user` or `group` (`list-attached-user-policies`, `list-user-policies`, `get-user-policy`, `put-group-policy`, etc.).
 
 #### Policy Size Limits, Quotas & Scaling Past 6,144 Characters
 
