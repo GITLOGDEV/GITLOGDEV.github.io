@@ -35,125 +35,11 @@ That brings us to **Episode 03**:
 
 ---
 
-## 2. The Production IAM Skeleton: Groups vs. Roles vs. Managed Policies
+## 2. The Two Policy Families: Identity-Based vs. Resource-Based
 
-Before touching S3, let's clear up three architectural questions that trip up almost every engineer transitioning from sandbox labs to production.
+When engineers first open AWS IAM, the list of policy names looks intimidating: Permissions Policies, Bucket Policies, Trust Policies, SCPs, RCPs, Permissions Boundaries, and Session Policies.
 
-```text
-[People / Teams]         [Front Door Keys]          [Isolated Roles]             [Reusable Permission Bundles]
-                                                   (Trust + Permissions)
-dev-test ──┬──► Group: BackendTeam ──(AssumeRole)──► AppBackendRole ◄───┐
-           │     (Users ONLY)                        (Dev/Backend)      │
-           │                                                            ├── Customer Managed Policy
-           └──► Group: QATeam      ──(AssumeRole)──► QARole         ◄───┘   (Bundles S3 + EC2, etc.)
-                 (Users ONLY)                        (QA/Audit)
-                                                        │
-                                                        ▼  API Request
-                                             +-----------------------+
-                                             |   S3 Bucket Resource  |
-                                             | (Resource Policy sits |
-                                             |  directly on bucket)  |
-                                             +-----------------------+
-```
-
-### 1. Why Production Splits Multiple IAM Roles (Instead of One Shared Role)
-An IAM Role is not "the company's single front door"—it is a **job-specific uniform**:
-* **Least privilege & blast radius:** A read-only engineer (`ReadOnlyRole`), a backend app (`AppBackendRole`), a QA tester (`QARole`), and a payment service (`PaymentLambdaRole`) should never share one bucket of permissions.
-* **Different callers require different Trust Policies:** Humans authenticate via IAM/SSO, EC2 trusts `ec2.amazonaws.com`, Lambda trusts `lambda.amazonaws.com`, and GitHub Actions trusts OIDC.
-* **Safer emergency revocation:** Remember from EP02 that **Revoke active sessions** invalidates *every* older session on that role. If 100 people and 50 services share one role, revoking one leaked token takes down the entire company.
-
-### 2. IAM Group vs. Managed Policy (Do NOT Mix Them Up!)
-A very common misconception is: *"Can I put business permissions in a new IAM Group and add my Role to that Group?"*
-
-**No.** AWS enforces a hard boundary:
-* **IAM Groups bundle *people* (IAM Users only):** Groups **cannot** contain IAM Roles, and Groups cannot be nested inside other Groups. In a Role-based architecture, Groups sit *outside* the door and only hold `sts:AssumeRole` permissions (so adding/removing a user never touches a Role's Trust Policy, and business permissions never leak onto static `AKIA...` keys).
-* **Managed Policies bundle *permissions*:** Want 5 different Roles to share the same S3 + EC2 access without copy-pasting JSON? Create **one Customer Managed Policy** and attach it to all 5 Roles.
-* **Can one Managed Policy combine multiple AWS services (like S3 + EC2)?** **Yes.** Inside a single policy's `"Statement": [ ... ]` array, you write one Statement scoped tightly to your S3 bucket ARN and a second Statement for EC2 actions.
-
-### 3. Which Identity Policy Type Belongs in Production?
-
-| Policy Type | Reusable Across Roles? | Version History & Rollback? | Production Verdict |
-| :--- | :--- | :--- | :--- |
-| **Customer Managed Policy** | **Yes** (attach 1 policy to N roles) | **Yes** (up to 5 versions) | **Production default** — least privilege, versioned, Terraform-friendly |
-| **AWS Managed Policy** *(e.g., `AmazonS3ReadOnlyAccess`)* | Yes | Managed by AWS | Great for labs; often **too broad** for production (e.g., reads *every* bucket) |
-| **Inline Policy** *(embedded 1:1 on a Role)* | **No** | **No** | Reserve strictly for 1:1 lifecycle rules like `AWSRevokeOlderSessions` |
-
-#### Key Differences & When to Use Each
-
-* **Customer Managed Policy (Your Production Default):** Standalone, reusable, and **versioned** (up to 5 versions: `v1`–`v5`). Updating the default version propagates automatically to every Role attached to it, and if a change breaks production you can roll back to a previous version in one command without touching any Role. Use this for almost all application and team permissions.
-* **AWS Managed Policy (Fast Start, Broad Scope):** Pre-built and maintained by AWS (e.g., `AmazonS3ReadOnlyAccess`). Great for quick labs or standard read-only roles, but you cannot edit it and it often grants broader access than least privilege allows (for example, all buckets instead of one bucket).
-* **Inline Policy (Strict 1:1 Coupling):** Embedded directly inside a single Role with no reuse and no version history—if you delete the Role, the policy disappears with it. Reserve it strictly for role-specific lifecycle or emergency rules like `AWSRevokeOlderSessions`.
-
-#### CLI Lifecycle Symmetry: Adding vs. Removing Each Policy Type
-
-Notice how cleanly the AWS CLI commands mirror each other across the three identity policy types:
-
-| Policy Type | Steps to Add | Steps to Remove |
-| :--- | :--- | :--- |
-| **Customer Managed Policy** | **2 steps:** `create-policy` (save to the IAM policy repository) → `attach-role-policy` (attach to a Role) | **2 steps:** `detach-role-policy` from **every** attached Role → `delete-policy` |
-| **AWS Managed Policy** | **1 step:** Already built by AWS — run `attach-role-policy` directly | **1 step:** Run `detach-role-policy` directly *(AWS Managed Policies themselves cannot be deleted)* |
-| **Inline Policy** | **1 step:** Not stored in the repository — embed directly with `put-role-policy` | **1 step:** Remove directly with `delete-role-policy` |
-
-*(When targeting an IAM User or Group instead of a Role, swap `role` for `user` or `group` in the CLI commands—the exact same pattern applies, e.g., `attach-user-policy`, `put-group-policy`, `delete-group-policy`.)*
-
-#### Policy Size Limits & Scaling Past 6,144 Characters
-
-Every Customer Managed Policy has a **fixed hard limit of 6,144 characters** (3× the Role Trust Policy default of 2,048 characters) and cannot be increased.
-
-*(Note: AWS IAM counts characters **excluding spaces, indentation, and newlines**, so formatting your JSON cleanly never wastes quota.)*
-
-| Policy Type | Character Limit (Excluding Whitespace) | Quota Increase Allowed? | Max Attached per Role |
-| :--- | :--- | :--- | :--- |
-| **Role Trust Policy** | Default **2,048** chars | **Yes** (up to **8,192** chars) | **1 only** *(cannot scale by attaching more)* |
-| **Customer Managed Policy** | **6,144** chars per policy | **No** *(fixed hard limit)* | Default **20** *(adjustable up to **25**)* |
-| **Inline Policy** | **10,240** chars combined on a Role *(5,120 for Group / 2,048 for User)* | **No** | Unlimited count, capped by the **10,240** total character limit |
-
-*(In 2026, AWS raised the default number of Managed Policies per Role from 10 to **20**, with quota increases available up to **25**.)*
-
-**What if bundling multiple services exceeds 6,144 characters?**
-Unlike a Trust Policy—where each Role has only one document—you never need to cram every permission into a single Managed Policy:
-
-* **Split by module across multiple Managed Policies (most common):** Put S3 + DynamoDB in `AppDataPolicy` and EC2 + CloudWatch in `AppOpsPolicy`, then attach both to `AppBackendRole`. With 20 policies per Role by default, you get **120,000+ characters** of effective capacity.
-* **Compact your JSON:** Combine actions sharing the same `Resource` into one `Statement`, use prefix wildcards (e.g., `ec2:Describe*`), and omit non-essential `Sid` values.
-* **Use tag-based access control (ABAC):** Instead of hardcoding dozens of bucket or resource ARNs, match resources dynamically with `aws:ResourceTag`—a few lines can replace thousands of characters.
-
-In practice, bundling a few services like S3 + EC2 usually takes only a few hundred to ~2,000 characters—well below 6,144; if it ever grows larger, just split it into a second Managed Policy and attach both.
-
-#### Customer Managed Policy Versioning & 1-Command Rollback
-
-Because Customer Managed Policies support up to **5 versions** (with one active default version), you never overwrite a policy blindly in production:
-
-```bash
-# 1. Publish a new policy version (v2) and make it active across all attached Roles
-aws iam create-policy-version \
-  --policy-arn "${POLICY_ARN}" \
-  --policy-document file://app-shared-s3-read-policy-v2.json \
-  --set-as-default \
-  --profile "${ADMIN_PROFILE}"
-
-# 2. List all saved versions (v1, v2, ...)
-aws iam list-policy-versions --policy-arn "${POLICY_ARN}" --profile "${ADMIN_PROFILE}"
-
-# 3. Instant rollback to v1 if v2 causes an outage (no Role edits needed)
-aws iam set-default-policy-version \
-  --policy-arn "${POLICY_ARN}" \
-  --version-id v1 \
-  --profile "${ADMIN_PROFILE}"
-
-# 4. Before hitting the 5-version limit (or before delete-policy), delete unused non-default versions
-aws iam delete-policy-version \
-  --policy-arn "${POLICY_ARN}" \
-  --version-id v2 \
-  --profile "${ADMIN_PROFILE}"
-```
-
----
-
-## 3. Identity-Based vs. Resource-Based Policies & The Universal Binary Rule
-
-AWS has a scary-sounding list of policy names: Permissions Policies, Bucket Policies, Trust Policies, SCPs, RCPs, Permissions Boundaries, and Session Policies.
-
-Here is the mental shortcut that unlocks all of them: **under the hood, every single AWS IAM JSON policy uses the exact same grammar and obeys one strict structural rule**—**without `"Principal"`** vs. **with `"Principal"`**.
+Here is the shortcut that unlocks all of them: **under the hood, every single AWS IAM JSON policy uses the exact same grammar and splits into just two structural families**—determined by **where it attaches** and whether it has a **`"Principal"`** field.
 
 > **The Universal Binary Rule:**
 > A policy statement either **MUST have a `"Principal"`** (because it is attached to a resource or a role's front door), or it **must NOT have a `"Principal"`** (because it attaches to an identity, session, or org guardrail).
@@ -180,8 +66,8 @@ Here is the mental shortcut that unlocks all of them: **under the hood, every si
 
 ```text
 +-----------------------------------+         +-----------------------------------+
-|    TEMPLATE A: IDENTITY SIDE      |         |     TEMPLATE B: RESOURCE SIDE     |
-|    (Permissions Policy)           |         |     (S3 Bucket / Trust Policy)    |
+|   FAMILY 1: IDENTITY-BASED        |         |   FAMILY 2: RESOURCE-BASED        |
+|   (Permissions Policy)            |         |   (S3 Bucket / Trust Policy)      |
 |                                   |         |                                   |
 | Attached to: User, Group, Role    | ------> | Attached to: S3, Role, KMS, SQS   |
 | Answers: "What can I do?"         | Request | Answers: "Who can touch me?"      |
@@ -189,20 +75,57 @@ Here is the mental shortcut that unlocks all of them: **under the hood, every si
 +-----------------------------------+         +-----------------------------------+
 ```
 
-### 3.1 Identity-Based vs. Resource-Based Policy (Side-by-Side)
+### 2.1 Side-by-Side Comparison
 
 | Feature | Identity-Based (Permissions) Policy | Resource-Based Policy |
 | :--- | :--- | :--- |
-| **Attached to** | IAM Users, Groups, or Roles | AWS Resources (S3 Buckets, IAM Roles, KMS Keys, SQS, SNS, Lambda) |
+| **Attached to** | IAM Users, Groups, or Roles | AWS Resources (S3 Buckets, IAM Roles, KMS Keys, SQS Queues, SNS Topics, Lambda Functions) |
 | **Core question** | *"What actions can this identity perform on which resources?"* | *"Which principals are allowed or denied access to this resource?"* |
-| **`Principal` element** | **Not allowed** (implied by the attached identity) | **Required** (must explicitly specify who is allowed or denied) |
-| **Policy storage** | Managed (AWS / Customer) or Inline | Always **inline** on the resource |
-| **Cross-account access** | Cannot grant access to another account's resource alone | Can grant direct cross-account access without `AssumeRole` (e.g., S3, SQS) |
+| **`Principal` element** | **Not allowed** (implied by the attached User/Group/Role) | **Required** (must explicitly name who is allowed or denied) |
+| **How it is managed** | AWS Managed, Customer Managed, or Inline *(see Section 3)* | Always **inline** directly on the resource itself (no managed policy library) |
+| **Direct cross-account access** | Cannot grant access to another account's resource alone | Can grant direct cross-account access without `AssumeRole` (e.g., S3, SQS) |
+
+### 2.2 Spot the Difference in JSON (No `Principal` vs. Required `Principal`)
+
+**Family 1 — Identity-Based Policy (attached to `AppBackendRole` — NO `Principal`):**
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowLabBucketRead",
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::ep03-policy-lab-123456789012/*"
+    }
+  ]
+}
+```
+
+**Family 2 — Resource-Based Policy (attached to the S3 Bucket — REQUIRES `Principal`):**
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowQARoleRead",
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": "arn:aws:iam::123456789012:role/QARole"
+      },
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::ep03-policy-lab-123456789012/*"
+    }
+  ]
+}
+```
 
 > **Aha! Moment from EP01 & EP02:**
-> An IAM Role's **Trust Policy** (`AssumeRolePolicyDocument`) is actually a **Resource-based Policy** (Template B) attached to the Role itself—that is why it requires a `"Principal"` field.
+> An IAM Role's **Trust Policy** (`AssumeRolePolicyDocument`) is actually a **Resource-Based Policy** (Family 2) attached to the Role itself—that is why it requires a `"Principal"` block. The Role is the resource being protected, and `sts:AssumeRole` is the action.
 
-### 3.2 Field-by-Field Cheat Sheet & the `"Resource"` Nuance
+### 2.3 Field-by-Field Cheat Sheet & the `"Resource"` Nuance
 
 When authoring JSON policies quickly, remember the exact required elements for the three everyday policy types:
 
@@ -219,34 +142,15 @@ When authoring JSON policies quickly, remember the exact required elements for t
 >    * **S3 Bucket Policy:** Bucket-level actions (`s3:ListBucket`) target the bucket ARN (`arn:aws:s3:::bucket-name`), whereas object-level actions (`s3:GetObject`) target the object ARN (`arn:aws:s3:::bucket-name/*`).
 >    * **KMS Key Policy / SQS / SNS:** Still requires `"Resource"`—often `"*"` for KMS (meaning *"this KMS key itself"*), or the queue/topic ARN for SQS/SNS.
 
-### 3.3 Resource-Side Nuances: The Deleted Role ARN Trap
+### 2.4 Resource-Side Nuances: The Deleted Role ARN Trap
 
 When you save a **Trust Policy** or **S3 Bucket Policy** referencing a specific IAM Role ARN in `"Principal"`, AWS internally converts that ARN into the role's immutable **Unique Principal ID** (e.g., `AROA...`).
 
 If you later delete and recreate the role with the exact same name, the recreated role receives a **new** `AROA...` ID, and the Bucket Policy or Trust Policy silently **breaks** until you re-save it with the new ARN.
 
-### 3.4 Identity-Side Nuances: Managed vs. Inline, Session Policies, Boundaries & Guardrails
+### 2.5 Where Do SCPs, RCPs, Permissions Boundaries & Session Policies Fit?
 
-#### Managed vs. Inline Permissions Policies
-
-Neither flavor allows a `"Principal"` key, but their lifecycle and operational models differ sharply:
-
-```text
-                           PERMISSIONS POLICIES
-                                    │
-           ┌────────────────────────┴────────────────────────┐
-           ▼                                                 ▼
-    MANAGED POLICIES                                  INLINE POLICIES
- • Standalone first-class IAM object               • Embedded directly in identity
- • Possesses unique ARN                            • No independent ARN / lifecycle
- • Reusable across hundreds of roles/users         • 1-to-1 tight coupling
- • Supports version control & instant rollbacks    • Deleted automatically with entity
- • Attached via: `attach-role-policy`              • Injected via: `put-role-policy`
-```
-
-#### Where Do Session Policies, Permissions Boundaries, SCPs & RCPs Fit?
-
-AWS separates policies into **Grantors** (which actually grant permissions) and **Guardrails** (which only cap maximum permissions or issue an Explicit Deny—they **never** grant permissions on their own). Notice how even the guardrails reuse the exact same two JSON templates:
+AWS separates policies into **Grantors** (which actually give permissions) and **Guardrails** (which only cap maximum permissions or issue an Explicit Deny—they **never** grant permissions on their own). Even the guardrails reuse the exact same two JSON templates:
 
 | Role in AWS | Policy Type | Underlying JSON Template | Purpose |
 | :--- | :--- | :--- | :--- |
@@ -264,6 +168,136 @@ AWS separates policies into **Grantors** (which actually grant permissions) and 
   ```
 * **Permissions Boundary:** Attached to an IAM User or Role to cap the maximum permissions that identity can ever hold (even if a broader permissions policy is attached).
 * **Service Control Policy (SCP):** Attached at the AWS Organizations Root, OU, or Account level to cap maximum effective permissions across an entire account.
+
+---
+
+## 3. Production Architecture: Groups, Roles & How to Manage Identity Policies
+
+Now that the two main policy families are clear, let's see how real production teams organize **Identity-Based Policies** at scale using **IAM Groups**, **multiple Roles**, and **Managed Policies**.
+
+```text
+[People / Teams]         [Front Door Keys]          [Isolated Roles]             [Reusable Permission Bundles]
+                                                   (Trust + Permissions)
+dev-test ──┬──► Group: BackendTeam ──(AssumeRole)──► AppBackendRole ◄───┐
+           │     (Users ONLY)                        (Dev/Backend)      │
+           │                                                            ├── Customer Managed Policy
+           └──► Group: QATeam      ──(AssumeRole)──► QARole         ◄───┘   (Bundles S3 + EC2, etc.)
+                 (Users ONLY)                        (QA/Audit)
+                                                        │
+                                                        ▼  API Request
+                                             +-----------------------+
+                                             |   S3 Bucket Resource  |
+                                             | (Resource Policy sits |
+                                             |  directly on bucket)  |
+                                             +-----------------------+
+```
+
+### 3.1 Why Production Splits Multiple IAM Roles (Instead of One Shared Role)
+An IAM Role is not "the company's single front door"—it is a **job-specific uniform**:
+* **Least privilege & blast radius:** A read-only engineer (`ReadOnlyRole`), a backend app (`AppBackendRole`), a QA tester (`QARole`), and a payment service (`PaymentLambdaRole`) should never share one bucket of permissions.
+* **Different callers require different Trust Policies:** Humans authenticate via IAM/SSO, EC2 trusts `ec2.amazonaws.com`, Lambda trusts `lambda.amazonaws.com`, and GitHub Actions trusts OIDC.
+* **Safer emergency revocation:** Remember from EP02 that **Revoke active sessions** invalidates *every* older session on that role. If 100 people and 50 services share one role, revoking one leaked token takes down the entire company.
+
+### 3.2 IAM Group vs. Managed Policy (Do NOT Mix Them Up!)
+A very common misconception is: *"Can I put business permissions in a new IAM Group and add my Role to that Group?"*
+
+**No.** AWS enforces a hard boundary:
+* **IAM Groups bundle *people* (IAM Users only):** Groups **cannot** contain IAM Roles, and Groups cannot be nested inside other Groups. In a Role-based architecture, Groups sit *outside* the door and only hold `sts:AssumeRole` permissions (so adding/removing a user never touches a Role's Trust Policy, and business permissions never leak onto static `AKIA...` keys).
+* **Managed Policies bundle *permissions*:** Want 5 different Roles to share the same S3 + EC2 access without copy-pasting JSON? Create **one Customer Managed Policy** and attach it to all 5 Roles.
+* **Can one Managed Policy combine multiple AWS services (like S3 + EC2)?** **Yes.** Inside a single policy's `"Statement": [ ... ]` array, you write one Statement scoped tightly to your S3 bucket ARN and a second Statement for EC2 actions.
+
+### 3.3 Three Ways to Manage Identity-Based Policies (And Their Quotas)
+
+Remember: the three management options below apply **only to Family 1 (Identity-Based Policies)**—Resource-Based Policies are always inline on the resource itself.
+
+```text
+                           PERMISSIONS POLICIES
+                                    │
+           ┌────────────────────────┴────────────────────────┐
+           ▼                                                 ▼
+    MANAGED POLICIES                                  INLINE POLICIES
+ • Standalone first-class IAM object               • Embedded directly in identity
+ • Possesses unique ARN                            • No independent ARN / lifecycle
+ • Reusable across hundreds of roles/users         • 1-to-1 tight coupling
+ • Supports version control & instant rollbacks    • Deleted automatically with entity
+ • Attached via: `attach-role-policy`              • Injected via: `put-role-policy`
+```
+
+| Management Method | Reusable Across Roles? | Version History & Rollback? | CLI Workflow (Add / Remove) | Production Verdict |
+| :--- | :--- | :--- | :--- | :--- |
+| **Customer Managed Policy** | **Yes** (attach 1 policy to N roles) | **Yes** (up to **5 saved versions** at a time; never auto-overwrites) | `create-policy` → `attach-role-policy` / `detach-role-policy` → `delete-policy` | **Production default** — least privilege, versioned, Terraform-friendly |
+| **AWS Managed Policy** *(e.g., `AmazonS3ReadOnlyAccess`)* | Yes | Managed by AWS (read-only) | `attach-role-policy` / `detach-role-policy` | Great for labs; often **too broad** for production (e.g., reads *every* bucket) |
+| **Inline Policy** *(embedded 1:1 on a Role)* | **No** | **No** (overwrites directly) | `put-role-policy` / `delete-role-policy` | Reserve strictly for 1:1 lifecycle rules like `AWSRevokeOlderSessions` |
+
+#### Key Differences & When to Use Each
+
+* **Customer Managed Policy (Your Production Default):** Standalone, reusable, and **versioned** (up to **5 saved versions** at a time: `v1`–`v5`). Updating the default version propagates automatically to every Role attached to it, and if a change breaks production you can roll back to a previous version in one command without touching any Role. Use this for almost all application and team permissions.
+* **AWS Managed Policy (Fast Start, Broad Scope):** Pre-built and maintained by AWS (e.g., `AmazonS3ReadOnlyAccess`). Great for quick labs or standard read-only roles, but you cannot edit it and it often grants broader access than least privilege allows (for example, all buckets instead of one bucket).
+* **Inline Policy (Strict 1:1 Coupling):** Embedded directly inside a single Role with no reuse and no version history (overwrites directly)—if you delete the Role, the policy disappears with it. Reserve it strictly for role-specific lifecycle or emergency rules like `AWSRevokeOlderSessions`.
+
+#### CLI Lifecycle Symmetry: Adding vs. Removing Each Policy Type
+
+Notice how cleanly the AWS CLI commands mirror each other across the three identity policy types:
+
+| Policy Type | Steps to Add | Steps to Remove |
+| :--- | :--- | :--- |
+| **Customer Managed Policy** | **2 steps:** `create-policy` (save to the IAM policy repository) → `attach-role-policy` (attach to a Role) | **2 steps:** `detach-role-policy` from **every** attached Role → `delete-policy` |
+| **AWS Managed Policy** | **1 step:** Already built by AWS — run `attach-role-policy` directly | **1 step:** Run `detach-role-policy` directly *(AWS Managed Policies themselves cannot be deleted)* |
+| **Inline Policy** | **1 step:** Not stored in the repository — embed directly with `put-role-policy` | **1 step:** Remove directly with `delete-role-policy` |
+
+*(When targeting an IAM User or Group instead of a Role, swap `role` for `user` or `group` in the CLI commands—the exact same pattern applies, e.g., `attach-user-policy`, `put-group-policy`, `delete-group-policy`.)*
+
+#### Policy Size Limits, Quotas & Scaling Past 6,144 Characters
+
+Every Customer Managed Policy has a **fixed hard limit of 6,144 characters** (3× the Role Trust Policy default of 2,048 characters) and cannot be increased.
+
+*(Note: AWS IAM counts characters **excluding spaces, indentation, and newlines**, so formatting your JSON cleanly never wastes quota.)*
+
+| Policy Type | Character Limit (Excluding Whitespace) | Quota Increase Allowed? | Max Attached per Role |
+| :--- | :--- | :--- | :--- |
+| **Role Trust Policy** | Default **2,048** chars | **Yes** (up to **8,192** chars) | **1 only** *(cannot scale by attaching more)* |
+| **Customer Managed Policy** | **6,144** chars per policy | **No** *(fixed hard limit)* | Default **20** *(combined AWS + Customer Managed; adjustable up to **25**)* |
+| **Inline Policy** | **10,240** chars combined on a Role *(5,120 for Group / 2,048 for User)* | **No** | Unlimited count, capped by the **10,240** total character limit |
+
+* **2026 Managed Policy Quota Update:** AWS raised the default number of Managed Policies per Role from 10 to **20** (combined AWS Managed + Customer Managed, adjustable up to **25**).
+* **5-Version Limit Behavior:** A Customer Managed Policy holds up to **5 saved versions at a time** (`v1`, `v2`, ...). Exceeding 5 does **not** auto-overwrite—CLI calls fail with `LimitExceeded` until you delete an older non-default version (`delete-policy-version`), while Terraform handles cleanup automatically.
+
+**What if bundling multiple services exceeds 6,144 characters?**
+Unlike a Trust Policy—where each Role has only one document—you never need to cram every permission into a single Managed Policy:
+
+* **Split by module across multiple Managed Policies (most common):** Put S3 + DynamoDB in `AppDataPolicy` and EC2 + CloudWatch in `AppOpsPolicy`, then attach both to `AppBackendRole`. With 20 policies per Role by default, you get **120,000+ characters** of effective capacity.
+* **Compact your JSON:** Combine actions sharing the same `Resource` into one `Statement`, use prefix wildcards (e.g., `ec2:Describe*`), and omit non-essential `Sid` values.
+* **Use tag-based access control (ABAC):** Instead of hardcoding dozens of bucket or resource ARNs, match resources dynamically with `aws:ResourceTag`—a few lines can replace thousands of characters.
+
+In practice, bundling a few services like S3 + EC2 usually takes only a few hundred to ~2,000 characters—well below 6,144; if it ever grows larger, just split it into a second Managed Policy and attach both.
+
+#### Customer Managed Policy Versioning & 1-Command Rollback
+
+Because Customer Managed Policies support up to **5 saved versions** (with one active default version), you never overwrite a policy blindly in production:
+
+```bash
+# 1. Publish a new policy version (v2) and make it active across all attached Roles
+aws iam create-policy-version \
+  --policy-arn "${POLICY_ARN}" \
+  --policy-document file://app-shared-s3-read-policy-v2.json \
+  --set-as-default \
+  --profile "${ADMIN_PROFILE}"
+
+# 2. List all saved versions (v1, v2, ...)
+aws iam list-policy-versions --policy-arn "${POLICY_ARN}" --profile "${ADMIN_PROFILE}"
+
+# 3. Instant rollback to v1 if v2 causes an outage (no Role edits needed)
+aws iam set-default-policy-version \
+  --policy-arn "${POLICY_ARN}" \
+  --version-id v1 \
+  --profile "${ADMIN_PROFILE}"
+
+# 4. Before hitting the 5-version limit (or before delete-policy), delete unused non-default versions
+aws iam delete-policy-version \
+  --policy-arn "${POLICY_ARN}" \
+  --version-id v2 \
+  --profile "${ADMIN_PROFILE}"
+```
 
 ---
 
