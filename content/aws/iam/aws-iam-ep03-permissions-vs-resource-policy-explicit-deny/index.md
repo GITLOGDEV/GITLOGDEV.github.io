@@ -149,11 +149,34 @@ aws iam delete-policy-version \
 
 ---
 
-## 3. The Only Two JSON Policy Structures in All of AWS
+## 3. Identity-Based vs. Resource-Based Policies & The Universal Binary Rule
 
-AWS has a scary-sounding list of policy names: Permissions Policies, Bucket Policies, Trust Policies, SCPs, RCPs, Permissions Boundaries, Session Policies.
+AWS has a scary-sounding list of policy names: Permissions Policies, Bucket Policies, Trust Policies, SCPs, RCPs, Permissions Boundaries, and Session Policies.
 
-Here is the mental shortcut: **under the hood, every single one of them uses the same JSON grammar and falls into just two structural templates**—**without `Principal`** vs. **with `Principal`**.
+Here is the mental shortcut that unlocks all of them: **under the hood, every single AWS IAM JSON policy uses the exact same grammar and obeys one strict structural rule**—**without `"Principal"`** vs. **with `"Principal"`**.
+
+> **The Universal Binary Rule:**
+> A policy statement either **MUST have a `"Principal"`** (because it is attached to a resource or a role's front door), or it **must NOT have a `"Principal"`** (because it attaches to an identity, session, or org guardrail).
+
+```text
+                               AWS IAM JSON POLICIES
+                                         │
+                 ┌───────────────────────┴───────────────────────┐
+                 ▼                                               ▼
+     RESOURCE-SIDE ARCHETYPE                         IDENTITY-SIDE ARCHETYPE
+    [ MUST have "Principal" ]                       [ NO "Principal" allowed ]
+                 │                                               │
+   Attached to the RESOURCE / DOOR                 Attached to the CALLER / IDENTITY
+   Answers: "WHO is allowed in?"                   Answers: "WHAT can this caller do?"
+                 │                                               │
+   ├── IAM Role Trust Policy                       ├── Permissions Policy (Managed/Inline)
+   ├── Resource Policy (S3, KMS, SQS, etc.)        ├── Session Policy (STS AssumeRole)
+   ├── Resource Control Policy (RCP)               ├── Permissions Boundary
+   └── VPC Endpoint Policy                         └── Service Control Policy (SCP)
+```
+
+* **Resource-side (`"Principal"` is mandatory):** When a policy sits directly on a resource (an S3 bucket, an SQS queue, or the front door of an IAM Role), AWS does not know who is knocking—you must explicitly specify who is allowed or denied.
+* **Identity-side (`"Principal"` is forbidden):** When a policy attaches to an IAM user, group, or role, the caller's identity is already established by context. Including `"Principal"` triggers a `MalformedPolicyDocument` validation error.
 
 ```text
 +-----------------------------------+         +-----------------------------------+
@@ -166,7 +189,7 @@ Here is the mental shortcut: **under the hood, every single one of them uses the
 +-----------------------------------+         +-----------------------------------+
 ```
 
-### Identity-Based vs. Resource-Based Policy
+### 3.1 Identity-Based vs. Resource-Based Policy (Side-by-Side)
 
 | Feature | Identity-Based (Permissions) Policy | Resource-Based Policy |
 | :--- | :--- | :--- |
@@ -177,9 +200,51 @@ Here is the mental shortcut: **under the hood, every single one of them uses the
 | **Cross-account access** | Cannot grant access to another account's resource alone | Can grant direct cross-account access without `AssumeRole` (e.g., S3, SQS) |
 
 > **Aha! Moment from EP01 & EP02:**
-> An IAM Role's **Trust Policy** is actually a **Resource-based Policy** (Template B) attached to the Role itself—that is why it requires a `"Principal"` field.
+> An IAM Role's **Trust Policy** (`AssumeRolePolicyDocument`) is actually a **Resource-based Policy** (Template B) attached to the Role itself—that is why it requires a `"Principal"` field.
 
-### Where Do SCPs, RCPs, and Boundaries Fit?
+### 3.2 Field-by-Field Cheat Sheet & the `"Resource"` Nuance
+
+When authoring JSON policies quickly, remember the exact required elements for the three everyday policy types:
+
+| Policy Type | Attached To | Required Fields (besides `"Effect"`) | Think of It As... |
+| :--- | :--- | :--- | :--- |
+| **1. Trust Policy** *(special resource policy)* | **IAM Role only** | `"Principal"` + `"Action"` *(**NO `"Resource"`** — the role itself is implicitly the resource)* | *"Who can enter this Role?"* |
+| **2. Permissions Policy** *(identity-based)* | **User, Group, or Role** | `"Action"` + `"Resource"` *(**NO `"Principal"`** — the attached identity is implicitly the caller)* | *"What can this identity do?"* |
+| **3. Resource-Based Policy** *(S3, SQS, KMS, SNS, Lambda, etc.)* | **The AWS Resource itself** | `"Principal"` + `"Action"` + `"Resource"` | *"Who can touch this resource?"* |
+
+> **Key Edge Cases to Remember:**
+> 1. **Optional `"Condition"`:** All three policy types accept a `"Condition"` block (e.g., require MFA, restrict by `aws:SourceIp`, check `aws:PrincipalOrgID`, or revoke via `aws:TokenIssueTime`).
+> 2. **`"Resource"` Differences:**
+>    * **Trust Policy:** AWS **forbids** `"Resource"` in the JSON—omit it completely.
+>    * **S3 Bucket Policy:** Bucket-level actions (`s3:ListBucket`) target the bucket ARN (`arn:aws:s3:::bucket-name`), whereas object-level actions (`s3:GetObject`) target the object ARN (`arn:aws:s3:::bucket-name/*`).
+>    * **KMS Key Policy / SQS / SNS:** Still requires `"Resource"`—often `"*"` for KMS (meaning *"this KMS key itself"*), or the queue/topic ARN for SQS/SNS.
+
+### 3.3 Resource-Side Nuances: The Deleted Role ARN Trap
+
+When you save a **Trust Policy** or **S3 Bucket Policy** referencing a specific IAM Role ARN in `"Principal"`, AWS internally converts that ARN into the role's immutable **Unique Principal ID** (e.g., `AROA...`).
+
+If you later delete and recreate the role with the exact same name, the recreated role receives a **new** `AROA...` ID, and the Bucket Policy or Trust Policy silently **breaks** until you re-save it with the new ARN.
+
+### 3.4 Identity-Side Nuances: Managed vs. Inline, Session Policies, Boundaries & Guardrails
+
+#### Managed vs. Inline Permissions Policies
+
+Neither flavor allows a `"Principal"` key, but their lifecycle and operational models differ sharply:
+
+```text
+                           PERMISSIONS POLICIES
+                                    │
+           ┌────────────────────────┴────────────────────────┐
+           ▼                                                 ▼
+    MANAGED POLICIES                                  INLINE POLICIES
+ • Standalone first-class IAM object               • Embedded directly in identity
+ • Possesses unique ARN                            • No independent ARN / lifecycle
+ • Reusable across hundreds of roles/users         • 1-to-1 tight coupling
+ • Supports version control & instant rollbacks    • Deleted automatically with entity
+ • Attached via: `attach-role-policy`              • Injected via: `put-role-policy`
+```
+
+#### Where Do Session Policies, Permissions Boundaries, SCPs & RCPs Fit?
 
 AWS separates policies into **Grantors** (which actually grant permissions) and **Guardrails** (which only cap maximum permissions or issue an Explicit Deny—they **never** grant permissions on their own). Notice how even the guardrails reuse the exact same two JSON templates:
 
@@ -189,6 +254,16 @@ AWS separates policies into **Grantors** (which actually grant permissions) and 
 | **Grantor** *(EP03 Focus)* | **Resource-based Policy** | **Template B** *(Has `Principal`)* | Grants/denies access directly on S3, Role Trust, KMS, SQS, etc. |
 | **Guardrail** *(Cannot grant alone)* | **SCP** / **Permissions Boundary** / **Session Policy** | **Template A** *(No `Principal`)* | Sets upper permission ceiling on the identity side |
 | **Guardrail** *(Cannot grant alone)* | **RCP** / **VPC Endpoint Policy** | **Template B** *(Has `Principal`)* | Sets upper ceiling on the resource/network side (e.g., org-wide HTTPS-only S3) |
+
+* **Session Policy:** Passed dynamically at runtime via `aws sts assume-role --policy` to down-scope a single STS session via intersection (`Effective Permissions = Identity Permissions ∩ Session Policy`):
+  ```bash
+  aws sts assume-role \
+    --role-arn "arn:aws:iam::123456789012:role/AppBackendRole" \
+    --role-session-name "batch-readonly-job" \
+    --policy '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::example-bucket-name/*"}]}'
+  ```
+* **Permissions Boundary:** Attached to an IAM User or Role to cap the maximum permissions that identity can ever hold (even if a broader permissions policy is attached).
+* **Service Control Policy (SCP):** Attached at the AWS Organizations Root, OU, or Account level to cap maximum effective permissions across an entire account.
 
 ---
 
@@ -574,7 +649,50 @@ The JSON output splits cleanly into two halves:
 
 ---
 
-## 7. Production Decision Guide: When to Use Which
+## 7. Equivalence & Production Decision Guide: When to Use Which
+
+### 7.1 Same-Account Equivalence (Resource Policy ↔ Permissions Policy)
+
+Within the **same AWS account**, an `Allow` Resource-Based Policy and an Identity-Based Permissions Policy produce the exact same effective access: removing the `"Principal"` block from the Bucket Policy and attaching it to the IAM Role yields identical behavior.
+
+**Option A — Resource Policy** *(attached to the S3 bucket, requires `"Principal"`)*:
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowAppBackendRoleRead",
+      "Effect": "Allow",
+      "Principal": { "AWS": "arn:aws:iam::123456789012:role/AppBackendRole" },
+      "Action": ["s3:ListBucket", "s3:GetObject"],
+      "Resource": [
+        "arn:aws:s3:::ep03-policy-lab-123456789012",
+        "arn:aws:s3:::ep03-policy-lab-123456789012/*"
+      ]
+    }
+  ]
+}
+```
+
+**Option B — Permissions Policy** *(attached to `AppBackendRole`, **NO `"Principal"`**)*:
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowAppBackendRoleRead",
+      "Effect": "Allow",
+      "Action": ["s3:ListBucket", "s3:GetObject"],
+      "Resource": [
+        "arn:aws:s3:::ep03-policy-lab-123456789012",
+        "arn:aws:s3:::ep03-policy-lab-123456789012/*"
+      ]
+    }
+  ]
+}
+```
+
+### 7.2 Production Decision Matrix
 
 | Production Use Case | Recommended Policy | Why? |
 | :--- | :--- | :--- |
