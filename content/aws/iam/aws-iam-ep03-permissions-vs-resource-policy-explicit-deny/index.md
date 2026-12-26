@@ -643,6 +643,71 @@ aws s3api get-object --bucket "${BUCKET}" --key secret.txt downloaded-qa.txt --p
 
 ---
 
+### Round 5 (Bonus): 1-Second Production Rollback (Broken `v2` → Instant Rollback to `v1`)
+
+With both `AppBackendRole` and `QARole` actively sharing `AppSharedS3ReadPolicy`, let's verify Customer Managed Policy versioning in 60 seconds: intentionally break production with `v2`, confirm both roles lose S3 access simultaneously, then roll back to `v1` in one command. *(Remember: a Customer Managed Policy stores up to **5 saved versions** and never auto-overwrites.)*
+
+**1. Simulate a bad policy edit — publish `v2` (dropping `s3:GetObject`) as the new default:**
+
+```bash
+cat <<'EOF' > app-shared-broken-v2.json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowEC2DescribeRegionsOnly",
+      "Effect": "Allow",
+      "Action": ["ec2:DescribeRegions"],
+      "Resource": "*"
+    }
+  ]
+}
+EOF
+
+aws iam create-policy-version \
+  --policy-arn "${POLICY_ARN}" \
+  --policy-document file://app-shared-broken-v2.json \
+  --set-as-default \
+  --profile "${ADMIN_PROFILE}"
+
+sleep 10
+
+# Verify "edit once, affect all attached Roles": both Roles immediately lose S3 access
+aws s3api get-object --bucket "${BUCKET}" --key secret.txt downloaded-backend.txt --profile backend-role
+aws s3api get-object --bucket "${BUCKET}" --key secret.txt downloaded-qa.txt --profile qa-role
+```
+
+**Expected Output:** **Both `AppBackendRole` and `QARole` fail with `AccessDenied`**—proving a single Managed Policy update propagates across every attached Role.
+
+**2. Inspect saved policy versions:**
+
+```bash
+aws iam list-policy-versions \
+  --policy-arn "${POLICY_ARN}" \
+  --profile "${ADMIN_PROFILE}"
+```
+
+**Expected Output:** Lists **`v2`** (`"IsDefaultVersion": true`) alongside **`v1`** (`"IsDefaultVersion": false`, safely preserved in version history).
+
+**3. Roll back to `v1` in 1 command (no `AssumeRole` refresh, no Role edits needed):**
+
+```bash
+aws iam set-default-policy-version \
+  --policy-arn "${POLICY_ARN}" \
+  --version-id v1 \
+  --profile "${ADMIN_PROFILE}"
+
+sleep 10
+
+# Re-test: both Roles recover immediately
+aws s3api get-object --bucket "${BUCKET}" --key secret.txt downloaded-backend.txt --profile backend-role && cat downloaded-backend.txt
+aws s3api get-object --bucket "${BUCKET}" --key secret.txt downloaded-qa.txt --profile qa-role && cat downloaded-qa.txt
+```
+
+**Expected Output:** Both `AppBackendRole` and `QARole` immediately print `prod-db-endpoint=orders-db.internal` again.
+
+---
+
 ## 6. Pro Troubleshooting: Debugging `AccessDenied` in 5 Seconds
 
 In real accounts with dozens of Identity Policies, Trust Policies, Bucket Policies, and SCPs, never guess which side blocked you. When an AWS CLI error prints an **`authorization id`** at the end (for example, `...authorization id: 7low8tpxp15g3d1wim2t53sn8`), inspect the exact evaluation snapshot with **IAM Access Troubleshooter**:
@@ -794,9 +859,10 @@ aws s3api delete-bucket-policy --bucket "${BUCKET}" --profile "${ADMIN_PROFILE}"
 aws s3 rm "s3://${BUCKET}/secret.txt" --profile "${ADMIN_PROFILE}"
 aws s3 rb "s3://${BUCKET}" --profile "${ADMIN_PROFILE}"
 
-# 2. Detach Customer Managed Policy from BOTH roles, then delete the policy
+# 2. Detach Customer Managed Policy from BOTH roles, remove non-default v2 (if created in Round 5), then delete the policy
 aws iam detach-role-policy --role-name "${BACKEND_ROLE}" --policy-arn "${POLICY_ARN}" --profile "${ADMIN_PROFILE}"
 aws iam detach-role-policy --role-name "${QA_ROLE}" --policy-arn "${POLICY_ARN}" --profile "${ADMIN_PROFILE}"
+aws iam delete-policy-version --policy-arn "${POLICY_ARN}" --version-id v2 --profile "${ADMIN_PROFILE}" 2>/dev/null || true
 aws iam delete-policy --policy-arn "${POLICY_ARN}" --profile "${ADMIN_PROFILE}"
 
 # 3. Clean up QATeam and QARole created in EP03
@@ -807,7 +873,7 @@ aws iam delete-role --role-name "${QA_ROLE}" --profile "${ADMIN_PROFILE}"
 
 # 4. Remove local temporary files
 rm -f qa-trust-policy.json qa-assume-policy.json app-shared-s3-read-policy.json \
-      bucket-flip-policy.json secret.txt downloaded-backend.txt downloaded-qa.txt
+      app-shared-broken-v2.json bucket-flip-policy.json secret.txt downloaded-backend.txt downloaded-qa.txt
 ```
 
 *(This leaves your EP02 `AppBackendRole`, `BackendTeam`, and `dev-test` intact; remove `[profile qa-role]` from `~/.aws/config` once you finish the lab.)*
