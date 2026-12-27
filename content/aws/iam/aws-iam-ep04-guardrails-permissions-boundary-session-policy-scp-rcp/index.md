@@ -1,0 +1,523 @@
+---
+title: "AWS IAM EP04 | The 4 Guardrails (Permissions Boundary, Session Policy, SCP & RCP) and the Complete Evaluation Funnel"
+date: 2026-12-27T12:00:00Z
+categories: ["AWS", "Security", "DevOps"]
+tags: ["AWS", "IAM", "Permissions Boundary", "Session Policy", "SCP", "RCP", "Organizations", "Cloud Security"]
+author: "DevOps Engineer"
+showToc: true
+TocOpen: true
+draft: false
+summary: "Episode 4 of the AWS IAM series (Policy Finale): why guardrails exist in production, hands-on single-account CLI labs for Permissions Boundaries and Session Policies, a Python multi-tenant SaaS example, SCP vs. RCP in AWS Organizations, and the complete IAM policy evaluation funnel."
+---
+
+## Official Documentation & Series Links
+* **Previous Episodes:**
+  * [AWS IAM EP01 | Under the Hood: Roles, Trust Policies & STS](/aws/iam/aws-iam-ep01-under-the-hood-roles-trust-policies-sts/)
+  * [AWS IAM EP02 | AssumeRole Deep Dive: :root vs. :user/name, IAM Groups, MFA Hardening, and Session Revocation](/aws/iam/aws-iam-ep02-assume-role-root-vs-user-deep-dive/)
+  * [AWS IAM EP03 | Permissions Policy vs. Resource Policy: Two-Role Collision Lab, Managed Policies & 5-Second Debugging](/aws/iam/aws-iam-ep03-permissions-vs-resource-policy-explicit-deny/)
+* [AWS IAM User Guide: Permissions boundaries for IAM entities](https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_boundaries.html)
+* [AWS IAM User Guide: Session policies](https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies.html#policies_session)
+* [AWS Organizations User Guide: Service control policies (SCPs)](https://docs.aws.amazon.com/organizations/latest/userguide/orgs_manage_policies_scps.html)
+* [AWS Organizations User Guide: Resource control policies (RCPs)](https://docs.aws.amazon.com/organizations/latest/userguide/orgs_manage_policies_rcps.html)
+* [AWS IAM Policy Reference: Policy Evaluation Logic](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_evaluation-logic.html)
+
+---
+
+## 1. The Bridge from EP03: From Grantors to Guardrails
+
+In **EP03**, we mastered the two policy types that **actually grant permissions (Grantors)**—**Identity-based Policies** (Template A, no `Principal`) and **Resource-based Policies** (Template B, requires `Principal`)—along with the three precedence tiers (**Explicit Deny > Explicit Allow > Implicit Deny**).
+
+That leaves the second half of the AWS IAM policy engine: **Guardrails**.
+
+> **The Golden Rule of Every Guardrail:**
+> A guardrail **NEVER grants permissions on its own**. It only draws an upper ceiling (evaluated via **intersection / AND**) or issues an **Explicit Deny**. Even if a role has `AdministratorAccess` attached, it cannot step outside its guardrails.
+
+In **EP04**, we close out the IAM Policy series by covering all **four production guardrails**:
+
+| Guardrail | Scope | JSON Template *(from EP03)* | Requires AWS Organizations / SSO? | Single-Account CLI Lab? |
+| :--- | :--- | :--- | :--- | :--- |
+| **Permissions Boundary** | Single IAM User or Role | **Template A** *(No `Principal`)* | Neither | **Yes (Lab 1)** |
+| **Session Policy** | Single `ASIA...` STS session | **Template A** *(No `Principal`)* | Neither | **Yes (Lab 2)** |
+| **SCP** *(Service Control Policy)* | Organization / OU / Member Account **identities** | **Template A** *(No `Principal`)* | **Organizations only** *(No SSO needed)* | Architecture + JSON |
+| **RCP** *(Resource Control Policy)* | Organization / OU / Member Account **resources** | **Template B** *(Requires `Principal`)* | **Organizations only** *(No SSO needed)* | Architecture + JSON |
+
+---
+
+## 2. Guardrail #1: Permissions Boundaries (Preventing Privilege Escalation)
+
+### Why Not Just Remove `AdministratorAccess`?
+
+When engineers first see a Permissions Boundary demo—blocking EC2 on a role that has `AdministratorAccess`—the immediate reaction is: *"If you don't want the role to touch EC2, why attach `AdministratorAccess` in the first place?"*
+
+In production, Permissions Boundaries exist to solve one specific dilemma: **safely delegating `iam:CreateRole` to developers and CI/CD pipelines.**
+
+Every time a developer deploys a new **Lambda function, ECS service, or EC2 instance** via Terraform or Serverless, AWS requires a dedicated IAM Execution Role for that workload. Security teams are stuck between two bad choices:
+
+1. **Refuse to grant `iam:CreateRole`**: Every new microservice requires a ticket to the Ops/Security team. Engineering velocity grinds to a halt.
+2. **Grant `iam:CreateRole` + `iam:AttachRolePolicy` directly**: Developers can now self-serve, *but* anyone can write 5 lines of Terraform to create a new role with `AdministratorAccess` and assume it—instantly escalating from a standard developer to a full account admin (**Privilege Escalation**).
+
+*(Note: A CI/CD pipeline that only pushes Docker images to ECR does **not** need `iam:CreateRole`—it only assumes one pre-created `GitHubECRPushRole`. You only need `iam:CreateRole` when a developer or Terraform pipeline deploys new AWS services that require their own execution roles.)*
+
+**How Permissions Boundaries solve it:**
+Security grants developers `iam:CreateRole`, with a mandatory `Condition` requiring every newly created role to attach a pre-approved boundary (e.g., `DevAppBoundary` allowing only S3, DynamoDB, and CloudWatch). Even if a developer attaches `AdministratorAccess` to their new Lambda role, the effective permissions are capped by the **intersection**:
+
+```text
+Effective Permissions = Identity Policy ∩ Permissions Boundary
+```
+
+* Must be an **AWS Managed** or **Customer Managed** policy (Inline policies cannot be used as boundaries).
+* Uses **Template A** (no `Principal`).
+* Attaching a boundary with **zero** Identity-based policies results in **zero permissions**.
+
+---
+
+## 3. Guardrail #2: Session Policies (Multi-Tenant Isolation Without Role Explosion)
+
+### Why Not Just Create Another Role?
+
+A **Session Policy** is an inline JSON policy passed dynamically inside `sts:AssumeRole --policy`. Unlike a Permissions Boundary, it is **not attached to the IAM Role itself**—the role stays untouched.
+
+Again, the obvious question: *"If I want a session that can only read `public.txt`, why not just create a second role?"*
+
+Because of **Role Explosion** and **Multi-Tenant SaaS Isolation**:
+
+* Imagine a B2B SaaS platform with **5,000 enterprise tenants** storing files in a single shared S3 bucket (`/tenant-1/` through `/tenant-5000/`).
+* AWS IAM has a **default quota of 1,000 roles per account**—you cannot create 5,000 tenant roles.
+* Relying purely on application `if/else` checks while holding a bucket-wide role risks a single path-traversal bug leaking Tenant B's data to Tenant A.
+
+With **Session Policies** (known in AWS SaaS architecture as the **Token Vending Machine** pattern—and also used under the hood by **AWS Transfer Family** for managed SFTP):
+1. You create **1** shared role (`SaaSDataAccessRole`) with access to the whole bucket.
+2. When Tenant `1024` logs in, your backend calls `sts:AssumeRole` and passes a dynamic Session Policy scoped strictly to `s3://company-saas-data/tenant-1024/*`.
+3. AWS STS **cryptographically embeds that Session Policy inside the issued `SessionToken`** (which is why Session Policies have a **2,048-character limit**). Every downstream S3 request is evaluated against `Role Permissions ∩ Session Policy`.
+
+### How It Looks in Real Application Code (Python `boto3`)
+
+In production, engineers don't type `--policy` in a terminal—your backend code mints a scoped client in ~20 lines:
+
+```python
+import json
+import boto3
+
+ROLE_ARN = "arn:aws:iam::123456789012:role/SaaSDataAccessRole"
+BUCKET_NAME = "company-saas-data"
+
+def get_tenant_s3_client(tenant_id: str):
+    # 1. Dynamically build a Session Policy restricted to this tenant's prefix
+    session_policy = {
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Effect": "Allow",
+                "Action": ["s3:GetObject", "s3:PutObject"],
+                "Resource": f"arn:aws:s3:::{BUCKET_NAME}/{tenant_id}/*"
+            }
+        ]
+    }
+
+    # 2. Mint scoped temporary ASIA... credentials via STS
+    sts = boto3.client("sts")
+    creds = sts.assume_role(
+        RoleArn=ROLE_ARN,
+        RoleSessionName=f"session-{tenant_id}",
+        Policy=json.dumps(session_policy),
+        DurationSeconds=3600
+    )["Credentials"]
+
+    # 3. Return an S3 client that AWS IAM physically locks to tenant_id/*
+    return boto3.client(
+        "s3",
+        aws_access_key_id=creds["AccessKeyId"],
+        aws_secret_access_key=creds["SecretAccessKey"],
+        aws_session_token=creds["SessionToken"],
+    )
+
+# Even if a bug accidentally requests tenant-9999/secret.txt, AWS returns AccessDenied
+s3 = get_tenant_s3_client(tenant_id="tenant-1024")
+obj = s3.get_object(Bucket=BUCKET_NAME, Key="tenant-1024/report.pdf")
+```
+
+> **Production Tips for Session Policies:**
+> * **Never trust a client-supplied `tenant_id`**: Derive it exclusively from your verified server-side auth token (JWT/session).
+> * **Cache credentials per tenant**: Calling `sts:AssumeRole` on every HTTP request adds latency and risks STS throttling. Cache credentials in memory/Redis for ~45 minutes (for 1-hour tokens).
+> * **Keep simple things simple**: For uploading/downloading a single file from a browser, an **S3 Pre-signed URL** is lighter than a Session Policy. Use Session Policies for directory-level access, managed SFTP, or defense-in-depth backend isolation.
+
+---
+
+## 4. Complete Hands-On Lab: Permissions Boundary & Session Policy (Single-Account CLI)
+
+Both labs run in a **single AWS account**—no AWS Organizations required—and reuse `AppBackendRole` and `dev-test` from **EP02/EP03**.
+
+> **Prerequisites:**
+> * An admin CLI profile (`admin`) in account `123456789012`.
+> * `dev-test` configured in `~/.aws/credentials` (`--profile dev-test`) and permitted to call `sts:AssumeRole` on `AppBackendRole` (e.g., via `BackendTeam` from EP02).
+> * Bash shell (Linux / macOS / WSL / Git Bash).
+
+### Step 0: Pre-Flight Cleanup & Variables
+
+```bash
+unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE
+
+export ADMIN_PROFILE="admin"
+export CALLER_PROFILE="dev-test"
+export ACCOUNT_ID=$(aws sts get-caller-identity --profile "${ADMIN_PROFILE}" --query Account --output text)
+export ROLE_NAME="AppBackendRole"
+export ROLE_ARN="arn:aws:iam::${ACCOUNT_ID}:role/${ROLE_NAME}"
+export BUCKET="ep04-guardrail-lab-${ACCOUNT_ID}"
+```
+
+---
+
+### Lab 1: Permissions Boundary — Admin Blocked + Zero-Grant Proof
+
+#### 1.1 Create the S3-Only Boundary Managed Policy
+
+```bash
+cat <<'EOF' > boundary-s3-only.json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowS3OnlyAsCeiling",
+      "Effect": "Allow",
+      "Action": "s3:*",
+      "Resource": "*"
+    }
+  ]
+}
+EOF
+
+export BOUNDARY_ARN=$(aws iam create-policy \
+  --policy-name Ep04S3OnlyBoundary \
+  --policy-document file://boundary-s3-only.json \
+  --profile "${ADMIN_PROFILE}" \
+  --query 'Policy.Arn' --output text)
+```
+
+#### 1.2 Baseline: Attach `AdministratorAccess` (No Boundary Yet)
+
+```bash
+aws iam attach-role-policy \
+  --role-name "${ROLE_NAME}" \
+  --policy-arn arn:aws:iam::aws:policy/AdministratorAccess \
+  --profile "${ADMIN_PROFILE}"
+
+sleep 10
+
+# Assume AppBackendRole as dev-test and export temporary credentials
+read -r AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN <<< "$(aws sts assume-role \
+  --role-arn "${ROLE_ARN}" \
+  --role-session-name boundary-baseline \
+  --profile "${CALLER_PROFILE}" \
+  --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' \
+  --output text)"
+export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+
+# Verify: Both S3 and EC2 succeed
+aws s3 ls
+aws ec2 describe-regions --region us-east-1 --query 'Regions[0:3].RegionName'
+```
+
+#### 1.3 Apply the Permissions Boundary (Keep `AdministratorAccess` Attached!)
+
+*(Important: Always `unset` the temporary `AWS_*` env vars before running `--profile "${ADMIN_PROFILE}"`, because environment variables take precedence over `--profile`.)*
+
+```bash
+unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+
+aws iam put-role-permissions-boundary \
+  --role-name "${ROLE_NAME}" \
+  --permissions-boundary "${BOUNDARY_ARN}" \
+  --profile "${ADMIN_PROFILE}"
+
+sleep 10
+
+read -r AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN <<< "$(aws sts assume-role \
+  --role-arn "${ROLE_ARN}" \
+  --role-session-name boundary-capped \
+  --profile "${CALLER_PROFILE}" \
+  --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' \
+  --output text)"
+export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+
+# Result 1: S3 STILL SUCCEEDS (Admin ∩ S3Only = S3)
+aws s3 ls
+
+# Result 2: EC2 FAILS with AccessDenied (even though AdministratorAccess is still attached!)
+aws ec2 describe-regions --region us-east-1
+```
+
+**Expected Output for EC2:**
+
+```text
+An error occurred (UnauthorizedOperation) when calling the DescribeRegions operation: You are not authorized to perform this operation.
+```
+
+#### 1.4 Proof That a Boundary Never Grants Permissions Alone
+
+Detach `AdministratorAccess` so `AppBackendRole` has **only** `Ep04S3OnlyBoundary` attached:
+
+```bash
+unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+
+aws iam detach-role-policy \
+  --role-name "${ROLE_NAME}" \
+  --policy-arn arn:aws:iam::aws:policy/AdministratorAccess \
+  --profile "${ADMIN_PROFILE}"
+
+sleep 10
+
+read -r AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN <<< "$(aws sts assume-role \
+  --role-arn "${ROLE_ARN}" \
+  --role-session-name boundary-only \
+  --profile "${CALLER_PROFILE}" \
+  --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' \
+  --output text)"
+export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+
+# Result: S3 FAILS with AccessDenied — even though the boundary explicitly says s3:*!
+aws s3 ls
+```
+
+Clean up the boundary before starting Lab 2:
+
+```bash
+unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+
+aws iam delete-role-permissions-boundary \
+  --role-name "${ROLE_NAME}" \
+  --profile "${ADMIN_PROFILE}"
+```
+
+---
+
+### Lab 2: Session Policy — Scoped Access Without Touching the Role
+
+#### 2.1 Create Test Bucket (`public.txt` + `secret.txt`) and Attach S3 Read-Only to the Role
+
+```bash
+aws s3 mb "s3://${BUCKET}" --region us-east-1 --profile "${ADMIN_PROFILE}"
+echo "public-info=hello" > public.txt
+echo "prod-db-password=top-secret" > secret.txt
+aws s3 cp public.txt "s3://${BUCKET}/public.txt" --profile "${ADMIN_PROFILE}"
+aws s3 cp secret.txt "s3://${BUCKET}/secret.txt" --profile "${ADMIN_PROFILE}"
+
+aws iam attach-role-policy \
+  --role-name "${ROLE_NAME}" \
+  --policy-arn arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess \
+  --profile "${ADMIN_PROFILE}"
+
+sleep 10
+```
+
+#### 2.2 Write a Dynamic Session Policy Allowing Only `public.txt`
+
+```bash
+cat <<EOF> session-public-only.json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "OnlyAllowPublicFile",
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::${BUCKET}/public.txt"
+    }
+  ]
+}
+EOF
+```
+
+#### 2.3 Assume the Role with `--policy` and Test Both Files
+
+```bash
+read -r AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN <<< "$(aws sts assume-role \
+  --role-arn "${ROLE_ARN}" \
+  --role-session-name tenant-public-only \
+  --policy file://session-public-only.json \
+  --profile "${CALLER_PROFILE}" \
+  --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' \
+  --output text)"
+export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+
+# Result 1: Reading public.txt SUCCEEDS
+aws s3api get-object --bucket "${BUCKET}" --key public.txt out-public.txt && cat out-public.txt
+
+# Result 2: Reading secret.txt FAILS with AccessDenied (despite AmazonS3ReadOnlyAccess on the role!)
+aws s3api get-object --bucket "${BUCKET}" --key secret.txt out-secret.txt
+```
+
+**Expected Output for `secret.txt`:**
+
+```text
+An error occurred (AccessDenied) when calling the GetObject operation: User: arn:aws:sts::123456789012:assumed-role/AppBackendRole/tenant-public-only is not authorized to perform: s3:GetObject on resource: "arn:aws:s3:::ep04-guardrail-lab-123456789012/secret.txt" because no session policy allows the s3:GetObject action
+```
+
+Notice the exact AWS error message: **`because no session policy allows the s3:GetObject action`**. We never touched `AppBackendRole`—we simply embedded a ceiling into this single `SessionToken`.
+
+---
+
+### Step 3: Lab Cleanup
+
+```bash
+unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+
+aws iam detach-role-policy \
+  --role-name "${ROLE_NAME}" \
+  --policy-arn arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess \
+  --profile "${ADMIN_PROFILE}"
+
+aws iam delete-policy \
+  --policy-arn "${BOUNDARY_ARN}" \
+  --profile "${ADMIN_PROFILE}"
+
+aws s3 rm "s3://${BUCKET}" --recursive --profile "${ADMIN_PROFILE}"
+aws s3 rb "s3://${BUCKET}" --profile "${ADMIN_PROFILE}"
+
+rm -f boundary-s3-only.json session-public-only.json public.txt secret.txt out-public.txt out-secret.txt
+```
+
+---
+
+## 5. Organization-Wide Guardrails: SCP vs. RCP
+
+Once a company grows beyond a single AWS account into **AWS Organizations**, local IAM policies are no longer enough. Two org-level guardrails sit at the very top: **SCP** (controls **identities**) and **RCP** (controls **resources**).
+
+> **Two Common Misconceptions Cleared Up:**
+> 1. **Neither SCP nor RCP requires IAM Identity Center (SSO).** They depend strictly on **AWS Organizations** and apply regardless of whether humans use IAM Users, `AssumeRole`, or SSO.
+> 2. **Neither SCP nor RCP applies to the Management Account.** They only govern **Member Accounts** inside the organization (which is why you should keep production workloads out of the Management Account).
+
+### Guardrail #3: SCP (Service Control Policy — Controlling Your People)
+
+* **Why ordinary IAM Policies aren't enough:** Inside a member account, an account administrator (`AdministratorAccess`) or the member account's **Root User** can simply delete any local `Deny` policy. An **SCP** is enforced from *outside* the member account by AWS Organizations—no one inside the member account (not even Root) can modify or bypass it.
+* **Who it restricts:** **Every** identity inside member accounts—standard IAM users, application roles, admins, and even the member account's Root User. *(Technical nuance: an SCP cannot stop Root from signing into the Console UI, but denying `*` for Root blocks every API call once logged in.)*
+* **3 Exceptions:** Management Account, AWS Service-Linked Roles, and **external account callers**.
+
+**Production SCP Example (Template A — No `Principal`):** Prevent anyone in member accounts from disabling CloudTrail:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "DenyDisableCloudTrail",
+      "Effect": "Deny",
+      "Action": [
+        "cloudtrail:StopLogging",
+        "cloudtrail:DeleteTrail"
+      ],
+      "Resource": "*"
+    }
+  ]
+}
+```
+
+---
+
+### Guardrail #4: RCP (Resource Control Policy — Protecting Your Vault)
+
+* **Why SCP isn't enough (The External Blind Spot):** SCPs only govern *your organization's identities*. Suppose a developer accidentally misconfigures an S3 bucket policy with `"Principal": "*"` (public access) or grants access to an external account. When an **external attacker or anonymous user** downloads files via the bucket URL (`https://<bucket>.s3.us-east-1.amazonaws.com/secret.txt`) or `--no-sign-request`, **that request never passes through your organization's SCP**.
+* **How RCP closes the gap:** An **RCP** attaches a central, non-removable ceiling to **every supported resource** (S3, SQS, KMS, STS, Secrets Manager, etc.) across your member accounts.
+* **Closing the EP03 loop:** In EP03, we wrote an HTTPS-only Explicit Deny on *one* S3 bucket. With an RCP, Security writes that rule **once** at the Organization level, and it automatically enforces HTTPS-only and blocks external organizations across 500 existing buckets—plus the 501st bucket created tomorrow.
+
+**Production RCP Example (Template B — Requires `"Principal": "*"`):** Enforce HTTPS-only and block non-organization access on all S3 buckets across member accounts:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "EnforceHTTPSOnlyOrgWide",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "s3:*",
+      "Resource": "*",
+      "Condition": {
+        "BoolIfExists": {
+          "aws:SecureTransport": "false"
+        }
+      }
+    },
+    {
+      "Sid": "DenyExternalOrgS3Access",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "s3:*",
+      "Resource": "*",
+      "Condition": {
+        "StringNotEquals": {
+          "aws:PrincipalOrgID": "o-xxxxxxxxxx"
+        },
+        "BoolIfExists": {
+          "aws:PrincipalIsAWSService": "false"
+        }
+      }
+    }
+  ]
+}
+```
+
+### Side-by-Side: SCP vs. RCP
+
+| Dimension | SCP *(Service Control Policy)* | RCP *(Resource Control Policy)* |
+| :--- | :--- | :--- |
+| **Mental Model** | **Controls your people's hands** *(Identity side)* | **Locks your vault doors** *(Resource side)* |
+| **JSON Template** | **Template A** *(No `Principal`)* | **Template B** *(Requires `"Principal": "*"`)* |
+| **Service Coverage** | Nearly all AWS services | Core data/access services (S3, SQS, KMS, STS, Secrets Manager, etc.) |
+| **Stops External / Anonymous Callers?** | **No** *(external callers bypass your SCP)* | **Yes** *(blocks external callers even if a Bucket Policy says `Allow *`)* |
+| **Applies to Management Account?** | **No** | **No** |
+
+---
+
+## 6. The Complete AWS Policy Map & Evaluation Funnel
+
+Putting **EP03** and **EP04** together gives you the complete modern AWS IAM policy landscape:
+
+| Tier | Identity Side *(Controlling People/Roles)* | Resource / Network Side *(Controlling Data/Pipes)* |
+| :--- | :--- | :--- |
+| **1. Org-Wide Maximum Ceiling** | **SCP** *(caps all member-account identities, including Admin & Root)* | **RCP** *(caps all member-account resources, including external callers)* |
+| **2. Local Guardrails** | **Permissions Boundary** *(role/user ceiling)*<br>**Session Policy** *(single STS session ceiling)* | **VPC Endpoint Policy** *(network-pipe ceiling preventing data exfiltration—covered in our upcoming VPC series)* |
+| **3. Actual Permission Grantors** | **Identity-based Policy** *(Managed / Inline)* | **Resource-based Policy** *(S3 Bucket Policy, Role Trust Policy, KMS)* |
+
+*(Legacy note: Old S3 ACLs are disabled by default on new buckets and officially superseded by Bucket Policies.)*
+
+### The Complete AWS IAM Policy Evaluation Funnel
+
+```text
+                       [ API Request Sent ]
+                                │
+                                ▼
+             1. Explicit Deny in ANY policy?   ──(YES)──► ❌ DENY (Overrides everything)
+                                │ NO
+                                ▼
+             2. Organizations SCP allows?      ──(NO)───► ❌ DENY (Org identity ceiling)
+                                │ YES (or not applicable)
+                                ▼
+             3. Organizations RCP allows?      ──(NO)───► ❌ DENY (Org resource ceiling)
+                                │ YES (or not applicable)
+                                ▼
+             4. Same-Account Resource Policy   ──(YES, except :root delegation
+                directly allows?                  & if no guardrail blocks)──► ✅ ALLOW
+                                │ NO
+                                ▼
+             5. Permissions Boundary allows?   ──(NO)───► ❌ DENY (Entity ceiling)
+                                │ YES (or none attached)
+                                ▼
+             6. Session Policy allows?         ──(NO)───► ❌ DENY (Session ceiling)
+                                │ YES (or none passed)
+                                ▼
+             7. Identity-based Policy allows?  ──(YES)──► ✅ ALLOW
+                                │ NO
+                                ▼
+                         ❌ IMPLICIT DENY
+```
+
+---
+
+## 7. Summary & What's Next in EP05
+
+1. **Guardrails never grant permissions**: Permissions Boundaries, Session Policies, SCPs, and RCPs only cap maximum permissions (intersection) or issue Explicit Denies.
+2. **Permissions Boundaries enable safe delegation**: Let developers run `iam:CreateRole` without risking Privilege Escalation.
+3. **Session Policies prevent Role Explosion**: Dynamically scope a single shared role per tenant by embedding a policy inside the `SessionToken`.
+4. **SCP controls identities; RCP controls resources**: Neither requires SSO, neither applies to the Management Account, and RCP closes SCP's external/public-access blind spot.
+
+**Policy Series Complete!** Through EP01–EP04, we mastered Roles, STS, Trust Policies, Grantors, and Guardrails—but our labs still relied on long-lived static `AKIA...` keys on disk. In **EP05**, we eliminate static keys for good with **AWS IAM Identity Center (SSO)** and **GitHub Actions OIDC**.
