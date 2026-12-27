@@ -69,6 +69,74 @@ Effective Permissions = Identity Policy ∩ Permissions Boundary
 * Uses **Template A** (no `Principal`).
 * Attaching a boundary with **zero** Identity-based policies results in **zero permissions**.
 
+### How It Looks in Real Production JSON
+
+In practice, enforcing a Permissions Boundary uses **two JSON policies working together**:
+
+**1. The Boundary Policy (`dev-app-boundary.json` — Template A, No `Principal`)**
+Defines the maximum ceiling any developer-created role can ever have (S3, DynamoDB, and CloudWatch Logs only):
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowedAppServicesCeiling",
+      "Effect": "Allow",
+      "Action": [
+        "s3:*",
+        "dynamodb:*",
+        "logs:*"
+      ],
+      "Resource": "*"
+    }
+  ]
+}
+```
+
+**2. The Developer / CI Delegation Policy (`dev-create-role-with-boundary.json`)**
+Attached to the developer or Terraform role. It allows creating roles and attaching policies **only** when `DevAppBoundary` is attached, and explicitly blocks removing or editing the boundary:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowCreateAndModifyRolesOnlyWithBoundary",
+      "Effect": "Allow",
+      "Action": [
+        "iam:CreateRole",
+        "iam:AttachRolePolicy",
+        "iam:DetachRolePolicy",
+        "iam:PutRolePolicy",
+        "iam:DeleteRolePolicy"
+      ],
+      "Resource": "arn:aws:iam::123456789012:role/dev-*",
+      "Condition": {
+        "StringEquals": {
+          "iam:PermissionsBoundary": "arn:aws:iam::123456789012:policy/DevAppBoundary"
+        }
+      }
+    },
+    {
+      "Sid": "DenyTamperingWithBoundary",
+      "Effect": "Deny",
+      "Action": [
+        "iam:DeleteRolePermissionsBoundary",
+        "iam:PutRolePermissionsBoundary",
+        "iam:CreatePolicyVersion",
+        "iam:DeletePolicy",
+        "iam:SetDefaultPolicyVersion"
+      ],
+      "Resource": [
+        "arn:aws:iam::123456789012:role/dev-*",
+        "arn:aws:iam::123456789012:policy/DevAppBoundary"
+      ]
+    }
+  ]
+}
+```
+
 ---
 
 ## 3. Guardrail #2: Session Policies (Multi-Tenant Isolation Without Role Explosion)
