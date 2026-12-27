@@ -237,6 +237,8 @@ export BUCKET="ep04-guardrail-lab-${ACCOUNT_ID}"
 
 ### Lab 1: Permissions Boundary — Admin Blocked + Zero-Grant Proof
 
+*(Note: Steps 1.1–1.4 use `${ADMIN_PROFILE}` to attach the boundary directly so you can observe the ceiling math fast. Step 1.5 adds the real production delegation policy from Section 2 so you can watch `dev-test` get blocked if they omit `--permissions-boundary`.)*
+
 #### 1.1 Create the S3-Only Boundary Managed Policy
 
 ```bash
@@ -346,7 +348,7 @@ export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
 aws s3 ls
 ```
 
-Clean up the boundary before starting Lab 2:
+Clean up the boundary on `AppBackendRole` before Step 1.5 / Lab 2:
 
 ```bash
 unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
@@ -354,6 +356,94 @@ unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
 aws iam delete-role-permissions-boundary \
   --role-name "${ROLE_NAME}" \
   --profile "${ADMIN_PROFILE}"
+```
+
+#### 1.5 (Optional) Production Delegation Test: Forcing `dev-test` to Attach the Boundary
+
+Now test the delegation policy from **Section 2** (`iam:PermissionsBoundary` condition) directly on `dev-test` using the `Ep04S3OnlyBoundary` we already created:
+
+```bash
+# 1. Give dev-test permission to create dev-* roles ONLY when Ep04S3OnlyBoundary is attached
+cat <<EOF > dev-delegation.json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowCreateRoleOnlyWithBoundary",
+      "Effect": "Allow",
+      "Action": [
+        "iam:CreateRole",
+        "iam:AttachRolePolicy",
+        "iam:DeleteRole",
+        "iam:DetachRolePolicy"
+      ],
+      "Resource": "arn:aws:iam::${ACCOUNT_ID}:role/dev-*",
+      "Condition": {
+        "StringEquals": {
+          "iam:PermissionsBoundary": "${BOUNDARY_ARN}"
+        }
+      }
+    },
+    {
+      "Sid": "DenyTamperingWithBoundary",
+      "Effect": "Deny",
+      "Action": [
+        "iam:DeleteRolePermissionsBoundary",
+        "iam:PutRolePermissionsBoundary"
+      ],
+      "Resource": "arn:aws:iam::${ACCOUNT_ID}:role/dev-*"
+    }
+  ]
+}
+EOF
+
+aws iam put-user-policy \
+  --user-name dev-test \
+  --policy-name Ep04DevRoleCreator \
+  --policy-document file://dev-delegation.json \
+  --profile "${ADMIN_PROFILE}"
+
+# Minimal Lambda trust policy for the test role
+cat <<'EOF' > lambda-trust.json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": { "Service": "lambda.amazonaws.com" },
+      "Action": "sts:AssumeRole"
+    }
+  ]
+}
+EOF
+
+sleep 10
+
+# Test A: Try creating a role WITHOUT --permissions-boundary -> FAILS with AccessDenied!
+aws iam create-role \
+  --role-name dev-lambda-test-role \
+  --assume-role-policy-document file://lambda-trust.json \
+  --profile "${CALLER_PROFILE}"
+
+# Test B: Create the same role WITH --permissions-boundary -> SUCCEEDS!
+aws iam create-role \
+  --role-name dev-lambda-test-role \
+  --assume-role-policy-document file://lambda-trust.json \
+  --permissions-boundary "${BOUNDARY_ARN}" \
+  --profile "${CALLER_PROFILE}"
+
+# Test C: Try removing the boundary from the role -> FAILS with Explicit Deny!
+aws iam delete-role-permissions-boundary \
+  --role-name dev-lambda-test-role \
+  --profile "${CALLER_PROFILE}"
+```
+
+Clean up Step 1.5 before starting Lab 2:
+
+```bash
+aws iam delete-role --role-name dev-lambda-test-role --profile "${ADMIN_PROFILE}"
+aws iam delete-user-policy --user-name dev-test --policy-name Ep04DevRoleCreator --profile "${ADMIN_PROFILE}"
+rm -f dev-delegation.json lambda-trust.json
 ```
 
 ---
