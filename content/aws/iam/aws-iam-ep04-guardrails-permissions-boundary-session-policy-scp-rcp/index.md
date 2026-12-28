@@ -119,6 +119,17 @@ Attached to the developer or Terraform role. It allows creating roles and attach
       }
     },
     {
+      "Sid": "AllowPassDevRolesToLambda",
+      "Effect": "Allow",
+      "Action": "iam:PassRole",
+      "Resource": "arn:aws:iam::123456789012:role/dev-*",
+      "Condition": {
+        "StringEquals": {
+          "iam:PassedToService": "lambda.amazonaws.com"
+        }
+      }
+    },
+    {
       "Sid": "DenyTamperingWithBoundary",
       "Effect": "Deny",
       "Action": [
@@ -369,13 +380,14 @@ cat <<EOF > dev-delegation.json
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "AllowCreateRoleOnlyWithBoundary",
+      "Sid": "AllowCreateAndModifyRolesOnlyWithBoundary",
       "Effect": "Allow",
       "Action": [
         "iam:CreateRole",
         "iam:AttachRolePolicy",
-        "iam:DeleteRole",
-        "iam:DetachRolePolicy"
+        "iam:DetachRolePolicy",
+        "iam:PutRolePolicy",
+        "iam:DeleteRolePolicy"
       ],
       "Resource": "arn:aws:iam::${ACCOUNT_ID}:role/dev-*",
       "Condition": {
@@ -385,13 +397,30 @@ cat <<EOF > dev-delegation.json
       }
     },
     {
+      "Sid": "AllowPassDevRolesToLambda",
+      "Effect": "Allow",
+      "Action": "iam:PassRole",
+      "Resource": "arn:aws:iam::${ACCOUNT_ID}:role/dev-*",
+      "Condition": {
+        "StringEquals": {
+          "iam:PassedToService": "lambda.amazonaws.com"
+        }
+      }
+    },
+    {
       "Sid": "DenyTamperingWithBoundary",
       "Effect": "Deny",
       "Action": [
         "iam:DeleteRolePermissionsBoundary",
-        "iam:PutRolePermissionsBoundary"
+        "iam:PutRolePermissionsBoundary",
+        "iam:CreatePolicyVersion",
+        "iam:DeletePolicy",
+        "iam:SetDefaultPolicyVersion"
       ],
-      "Resource": "arn:aws:iam::${ACCOUNT_ID}:role/dev-*"
+      "Resource": [
+        "arn:aws:iam::${ACCOUNT_ID}:role/dev-*",
+        "${BOUNDARY_ARN}"
+      ]
     }
   ]
 }
