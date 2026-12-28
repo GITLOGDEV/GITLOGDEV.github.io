@@ -258,7 +258,7 @@ aws sts get-caller-identity --profile "${ROLE_PROFILE}"
 
 ### Lab 1: Permissions Boundary — Admin Blocked + Zero-Grant Proof
 
-*(Note: Steps 1.1–1.4 use `${ADMIN_PROFILE}` to attach the boundary directly so you can observe the ceiling math fast. Step 1.5 attaches the real production delegation policy from Section 2 as a Customer Managed Policy to `AppBackendRole` so you can watch `--profile backend-role` get blocked if it omits `--permissions-boundary`.)*
+*(Note: Steps 1.1–1.4 use `${ADMIN_PROFILE}` to attach the boundary directly so you can observe the ceiling math fast. Step 1.5 attaches the production delegation policy from Section 2—plus scoped `dev-*` Lambda permissions—as a Customer Managed Policy to `AppBackendRole` so you can watch `--profile backend-role` enforce `--permissions-boundary`, exercise `iam:PassRole`, and prove `AdministratorAccess` on the created role still gets blocked from EC2 by the boundary.)*
 
 #### 1.1 Create the S3-Only Boundary Managed Policy
 
@@ -346,12 +346,13 @@ aws iam delete-role-permissions-boundary \
   --profile "${ADMIN_PROFILE}"
 ```
 
-#### 1.5 (Optional) Production Delegation Test: Forcing `AppBackendRole` to Attach the Boundary
+#### 1.5 (Optional) Production Delegation Test: Boundary Enforcement + Live Lambda `PassRole` Proof
 
-Following our EP02/EP03 rule (**never attach business/IAM policies directly to IAM user `dev-test`**, and always use **Customer Managed Policies** on Roles), attach the delegation policy from **Section 2** to `AppBackendRole` using the `Ep04S3OnlyBoundary` we already created:
+Following our EP02/EP03 rule (**never attach business/IAM policies directly to IAM user `dev-test`**, and always use **Customer Managed Policies** on Roles), attach the delegation policy from **Section 2** to `AppBackendRole` using the `Ep04S3OnlyBoundary` we already created—plus one minimal `AllowDevLambdaFunctions` statement so `${ROLE_PROFILE}` can deploy and invoke a real `dev-*` Lambda function to prove `iam:PassRole` and boundary enforcement end-to-end:
 
 ```bash
-# 1. Create a Customer Managed Policy allowing dev-* role creation ONLY with Ep04S3OnlyBoundary attached
+# 1. Create a Customer Managed Policy allowing dev-* role creation ONLY with Ep04S3OnlyBoundary attached,
+#    plus PassRole and dev-* Lambda permissions to verify the delegated role live
 cat <<EOF > dev-delegation.json
 {
   "Version": "2012-10-17",
@@ -383,6 +384,17 @@ cat <<EOF > dev-delegation.json
           "iam:PassedToService": "lambda.amazonaws.com"
         }
       }
+    },
+    {
+      "Sid": "AllowDevLambdaFunctions",
+      "Effect": "Allow",
+      "Action": [
+        "lambda:CreateFunction",
+        "lambda:GetFunction",
+        "lambda:InvokeFunction",
+        "lambda:DeleteFunction"
+      ],
+      "Resource": "arn:aws:lambda:*:${ACCOUNT_ID}:function:dev-*"
     },
     {
       "Sid": "DenyTamperingWithBoundary",
@@ -449,10 +461,92 @@ aws iam delete-role-permissions-boundary \
   --profile "${ROLE_PROFILE}"
 ```
 
+Now take **Test B** all the way to live execution: have `${ROLE_PROFILE}` intentionally attach `AdministratorAccess` to `dev-lambda-test-role`, package a 15-line Python Lambda, pass the role via `iam:PassRole`, and watch the running Lambda succeed on S3 yet fail on EC2:
+
+```bash
+# Test D (Step 1): Attach AdministratorAccess to dev-lambda-test-role as the developer profile
+# (Allowed ONLY because Ep04S3OnlyBoundary is attached to the role!)
+aws iam attach-role-policy \
+  --role-name dev-lambda-test-role \
+  --policy-arn arn:aws:iam::aws:policy/AdministratorAccess \
+  --profile "${ROLE_PROFILE}"
+
+# Wait 10s for IAM propagation before Lambda assumes the role
+sleep 10
+
+# Test D (Step 2): Write a minimal Lambda testing both S3 (inside boundary) and EC2 (outside boundary)
+cat <<'EOF' > index.py
+import boto3
+from botocore.exceptions import ClientError
+
+def handler(event, context):
+    result = {}
+    # 1. Test S3 (inside Boundary -> SUCCEEDS)
+    try:
+        buckets = [b["Name"] for b in boto3.client("s3").list_buckets()["Buckets"]]
+        result["s3_list_buckets"] = f"SUCCESS ({len(buckets)} buckets)"
+    except ClientError as e:
+        result["s3_list_buckets"] = f"DENIED: {e.response['Error']['Code']}"
+
+    # 2. Test EC2 (outside Boundary -> DENIED even with AdministratorAccess)
+    try:
+        boto3.client("ec2").describe_instances(MaxResults=5)
+        result["ec2_describe_instances"] = "SUCCESS"
+    except ClientError as e:
+        result["ec2_describe_instances"] = f"DENIED: {e.response['Error']['Code']}"
+
+    return result
+EOF
+
+# Package with Python's built-in zipfile module (works even if zip CLI is not installed)
+python3 -m zipfile -c lambda.zip index.py
+
+# Test D (Step 3): Deploy and invoke the Lambda as ${ROLE_PROFILE} (verifies iam:PassRole + Boundary)
+aws lambda create-function \
+  --function-name dev-boundary-test \
+  --runtime python3.12 \
+  --role "arn:aws:iam::${ACCOUNT_ID}:role/dev-lambda-test-role" \
+  --handler index.handler \
+  --zip-file fileb://lambda.zip \
+  --region "${REGION}" \
+  --profile "${ROLE_PROFILE}"
+
+aws lambda wait function-active-v2 \
+  --function-name dev-boundary-test \
+  --region "${REGION}" \
+  --profile "${ROLE_PROFILE}"
+
+aws lambda invoke \
+  --function-name dev-boundary-test \
+  --region "${REGION}" \
+  --profile "${ROLE_PROFILE}" \
+  response.json >/dev/null && cat response.json; echo
+```
+
+**Expected Output from Lambda (`response.json`):**
+
+```json
+{"s3_list_buckets": "SUCCESS (2 buckets)", "ec2_describe_instances": "DENIED: UnauthorizedOperation"}
+```
+
+*(Note: `lambda:GetFunction` is included in `AllowDevLambdaFunctions` because `aws lambda wait function-active-v2` polls the `GetFunction` API. If you also want to verify `iam:PassRole` restrictions directly, trying to pass `dev-lambda-test-role` to a non-Lambda service or passing a non-`dev-*` role to Lambda fails immediately with `AccessDeniedException`.)*
+
 Clean up Step 1.5 before starting Lab 2:
 
 ```bash
-aws iam delete-role --role-name dev-lambda-test-role --profile "${ADMIN_PROFILE}"
+aws lambda delete-function \
+  --function-name dev-boundary-test \
+  --region "${REGION}" \
+  --profile "${ROLE_PROFILE}"
+
+aws iam detach-role-policy \
+  --role-name dev-lambda-test-role \
+  --policy-arn arn:aws:iam::aws:policy/AdministratorAccess \
+  --profile "${ADMIN_PROFILE}"
+aws iam delete-role \
+  --role-name dev-lambda-test-role \
+  --profile "${ADMIN_PROFILE}"
+
 aws iam detach-role-policy \
   --role-name "${ROLE_NAME}" \
   --policy-arn "${DELEGATION_POLICY_ARN}" \
@@ -460,7 +554,8 @@ aws iam detach-role-policy \
 aws iam delete-policy \
   --policy-arn "${DELEGATION_POLICY_ARN}" \
   --profile "${ADMIN_PROFILE}"
-rm -f dev-delegation.json lambda-trust.json
+
+rm -f dev-delegation.json lambda-trust.json index.py lambda.zip response.json
 ```
 
 ---
