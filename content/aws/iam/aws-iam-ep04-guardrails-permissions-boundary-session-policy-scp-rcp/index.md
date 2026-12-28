@@ -226,29 +226,39 @@ obj = s3.get_object(Bucket=BUCKET_NAME, Key="tenant-1024/report.pdf")
 
 Both labs run in a **single AWS account**—no AWS Organizations required—and reuse `AppBackendRole` and `dev-test` from **EP02/EP03**.
 
-> **Prerequisites:**
+> **Prerequisites (Continuing from EP02/EP03):**
 > * An admin CLI profile (`admin`) in account `123456789012`.
-> * `dev-test` configured in `~/.aws/credentials` (`--profile dev-test`) and permitted to call `sts:AssumeRole` on `AppBackendRole` (e.g., via `BackendTeam` from EP02).
+> * From EP02/EP03: IAM user `dev-test` (in `BackendTeam`), `AppBackendRole` (with `:root` Trust Policy), and the auto-assuming CLI profile `backend-role` (`source_profile = dev-test`, `role_arn = AppBackendRole`).
 > * Bash shell (Linux / macOS / WSL / Git Bash).
 
-### Step 0: Pre-Flight Cleanup & Variables
+### Step 0: Pre-Flight Cleanup, Variables & Auto-Assuming Profile
 
 ```bash
 unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE
 
 export ADMIN_PROFILE="admin"
 export CALLER_PROFILE="dev-test"
+export ROLE_PROFILE="backend-role"
+export REGION="us-east-1"
 export ACCOUNT_ID=$(aws sts get-caller-identity --profile "${ADMIN_PROFILE}" --query Account --output text)
 export ROLE_NAME="AppBackendRole"
 export ROLE_ARN="arn:aws:iam::${ACCOUNT_ID}:role/${ROLE_NAME}"
 export BUCKET="ep04-guardrail-lab-${ACCOUNT_ID}"
+
+# Ensure the auto-assuming profile from EP03 is configured (auto-renews STS credentials)
+aws configure set source_profile "${CALLER_PROFILE}" --profile "${ROLE_PROFILE}"
+aws configure set role_arn "${ROLE_ARN}" --profile "${ROLE_PROFILE}"
+aws configure set region "${REGION}" --profile "${ROLE_PROFILE}"
+
+# Verify identity switches to assumed-role/AppBackendRole automatically
+aws sts get-caller-identity --profile "${ROLE_PROFILE}"
 ```
 
 ---
 
 ### Lab 1: Permissions Boundary — Admin Blocked + Zero-Grant Proof
 
-*(Note: Steps 1.1–1.4 use `${ADMIN_PROFILE}` to attach the boundary directly so you can observe the ceiling math fast. Step 1.5 adds the real production delegation policy from Section 2 so you can watch `dev-test` get blocked if they omit `--permissions-boundary`.)*
+*(Note: Steps 1.1–1.4 use `${ADMIN_PROFILE}` to attach the boundary directly so you can observe the ceiling math fast. Step 1.5 attaches the real production delegation policy from Section 2 as a Customer Managed Policy to `AppBackendRole` so you can watch `--profile backend-role` get blocked if it omits `--permissions-boundary`.)*
 
 #### 1.1 Create the S3-Only Boundary Managed Policy
 
@@ -284,27 +294,14 @@ aws iam attach-role-policy \
 
 sleep 10
 
-# Assume AppBackendRole as dev-test and export temporary credentials
-read -r AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN <<< "$(aws sts assume-role \
-  --role-arn "${ROLE_ARN}" \
-  --role-session-name boundary-baseline \
-  --profile "${CALLER_PROFILE}" \
-  --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' \
-  --output text)"
-export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
-
-# Verify: Both S3 and EC2 succeed
-aws s3 ls
-aws ec2 describe-regions --region us-east-1 --query 'Regions[0:3].RegionName'
+# Verify via auto-assuming profile: Both S3 and EC2 succeed
+aws s3 ls --profile "${ROLE_PROFILE}"
+aws ec2 describe-regions --region "${REGION}" --query 'Regions[0:3].RegionName' --profile "${ROLE_PROFILE}"
 ```
 
 #### 1.3 Apply the Permissions Boundary (Keep `AdministratorAccess` Attached!)
 
-*(Important: Always `unset` the temporary `AWS_*` env vars before running `--profile "${ADMIN_PROFILE}"`, because environment variables take precedence over `--profile`.)*
-
 ```bash
-unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
-
 aws iam put-role-permissions-boundary \
   --role-name "${ROLE_NAME}" \
   --permissions-boundary "${BOUNDARY_ARN}" \
@@ -312,19 +309,11 @@ aws iam put-role-permissions-boundary \
 
 sleep 10
 
-read -r AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN <<< "$(aws sts assume-role \
-  --role-arn "${ROLE_ARN}" \
-  --role-session-name boundary-capped \
-  --profile "${CALLER_PROFILE}" \
-  --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' \
-  --output text)"
-export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
-
 # Result 1: S3 STILL SUCCEEDS (Admin ∩ S3Only = S3)
-aws s3 ls
+aws s3 ls --profile "${ROLE_PROFILE}"
 
 # Result 2: EC2 FAILS with AccessDenied (even though AdministratorAccess is still attached!)
-aws ec2 describe-regions --region us-east-1
+aws ec2 describe-regions --region "${REGION}" --profile "${ROLE_PROFILE}"
 ```
 
 **Expected Output for EC2:**
@@ -338,8 +327,6 @@ An error occurred (UnauthorizedOperation) when calling the DescribeRegions opera
 Detach `AdministratorAccess` so `AppBackendRole` has **only** `Ep04S3OnlyBoundary` attached:
 
 ```bash
-unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
-
 aws iam detach-role-policy \
   --role-name "${ROLE_NAME}" \
   --policy-arn arn:aws:iam::aws:policy/AdministratorAccess \
@@ -347,34 +334,24 @@ aws iam detach-role-policy \
 
 sleep 10
 
-read -r AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN <<< "$(aws sts assume-role \
-  --role-arn "${ROLE_ARN}" \
-  --role-session-name boundary-only \
-  --profile "${CALLER_PROFILE}" \
-  --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' \
-  --output text)"
-export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
-
 # Result: S3 FAILS with AccessDenied — even though the boundary explicitly says s3:*!
-aws s3 ls
+aws s3 ls --profile "${ROLE_PROFILE}"
 ```
 
 Clean up the boundary on `AppBackendRole` before Step 1.5 / Lab 2:
 
 ```bash
-unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
-
 aws iam delete-role-permissions-boundary \
   --role-name "${ROLE_NAME}" \
   --profile "${ADMIN_PROFILE}"
 ```
 
-#### 1.5 (Optional) Production Delegation Test: Forcing `dev-test` to Attach the Boundary
+#### 1.5 (Optional) Production Delegation Test: Forcing `AppBackendRole` to Attach the Boundary
 
-Now test the delegation policy from **Section 2** (`iam:PermissionsBoundary` condition) directly on `dev-test` using the `Ep04S3OnlyBoundary` we already created:
+Following our EP02/EP03 rule (**never attach business/IAM policies directly to IAM user `dev-test`**, and always use **Customer Managed Policies** on Roles), attach the delegation policy from **Section 2** to `AppBackendRole` using the `Ep04S3OnlyBoundary` we already created:
 
 ```bash
-# 1. Give dev-test permission to create dev-* roles ONLY when Ep04S3OnlyBoundary is attached
+# 1. Create a Customer Managed Policy allowing dev-* role creation ONLY with Ep04S3OnlyBoundary attached
 cat <<EOF > dev-delegation.json
 {
   "Version": "2012-10-17",
@@ -426,10 +403,15 @@ cat <<EOF > dev-delegation.json
 }
 EOF
 
-aws iam put-user-policy \
-  --user-name dev-test \
+export DELEGATION_POLICY_ARN=$(aws iam create-policy \
   --policy-name Ep04DevRoleCreator \
   --policy-document file://dev-delegation.json \
+  --profile "${ADMIN_PROFILE}" \
+  --query 'Policy.Arn' --output text)
+
+aws iam attach-role-policy \
+  --role-name "${ROLE_NAME}" \
+  --policy-arn "${DELEGATION_POLICY_ARN}" \
   --profile "${ADMIN_PROFILE}"
 
 # Minimal Lambda trust policy for the test role
@@ -452,26 +434,32 @@ sleep 10
 aws iam create-role \
   --role-name dev-lambda-test-role \
   --assume-role-policy-document file://lambda-trust.json \
-  --profile "${CALLER_PROFILE}"
+  --profile "${ROLE_PROFILE}"
 
 # Test B: Create the same role WITH --permissions-boundary -> SUCCEEDS!
 aws iam create-role \
   --role-name dev-lambda-test-role \
   --assume-role-policy-document file://lambda-trust.json \
   --permissions-boundary "${BOUNDARY_ARN}" \
-  --profile "${CALLER_PROFILE}"
+  --profile "${ROLE_PROFILE}"
 
 # Test C: Try removing the boundary from the role -> FAILS with Explicit Deny!
 aws iam delete-role-permissions-boundary \
   --role-name dev-lambda-test-role \
-  --profile "${CALLER_PROFILE}"
+  --profile "${ROLE_PROFILE}"
 ```
 
 Clean up Step 1.5 before starting Lab 2:
 
 ```bash
 aws iam delete-role --role-name dev-lambda-test-role --profile "${ADMIN_PROFILE}"
-aws iam delete-user-policy --user-name dev-test --policy-name Ep04DevRoleCreator --profile "${ADMIN_PROFILE}"
+aws iam detach-role-policy \
+  --role-name "${ROLE_NAME}" \
+  --policy-arn "${DELEGATION_POLICY_ARN}" \
+  --profile "${ADMIN_PROFILE}"
+aws iam delete-policy \
+  --policy-arn "${DELEGATION_POLICY_ARN}" \
+  --profile "${ADMIN_PROFILE}"
 rm -f dev-delegation.json lambda-trust.json
 ```
 
@@ -482,7 +470,7 @@ rm -f dev-delegation.json lambda-trust.json
 #### 2.1 Create Test Bucket (`public.txt` + `secret.txt`) and Attach S3 Read-Only to the Role
 
 ```bash
-aws s3 mb "s3://${BUCKET}" --region us-east-1 --profile "${ADMIN_PROFILE}"
+aws s3 mb "s3://${BUCKET}" --region "${REGION}" --profile "${ADMIN_PROFILE}"
 echo "public-info=hello" > public.txt
 echo "prod-db-password=top-secret" > secret.txt
 aws s3 cp public.txt "s3://${BUCKET}/public.txt" --profile "${ADMIN_PROFILE}"
@@ -499,7 +487,7 @@ sleep 10
 #### 2.2 Write a Dynamic Session Policy Allowing Only `public.txt`
 
 ```bash
-cat <<EOF> session-public-only.json
+cat <<EOF > session-public-only.json
 {
   "Version": "2012-10-17",
   "Statement": [
@@ -515,6 +503,8 @@ EOF
 ```
 
 #### 2.3 Assume the Role with `--policy` and Test Both Files
+
+*(Why explicit `sts assume-role` here instead of `--profile backend-role`? Because `~/.aws/config` auto-assuming profiles cannot pass a dynamic inline `--policy` (Session Policy) at runtime—so minting a scoped session token requires calling `sts:AssumeRole --policy` explicitly.)*
 
 ```bash
 read -r AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN <<< "$(aws sts assume-role \
