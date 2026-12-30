@@ -614,7 +614,106 @@ fi
 {"s3_list_buckets": "SUCCESS (2 buckets)", "dynamodb_list_tables": "SUCCESS (0 tables)", "ec2_describe_instances": "DENIED: UnauthorizedOperation"}
 ```
 
-*(Note: `lambda:GetFunction` is included in `AllowDevLambdaFunctions` because `aws lambda wait function-active-v2` polls the `GetFunction` API. Polling `filter-log-events` avoids the async delivery race right after a cold-start invocation and proves the Lambda execution role actually delivered logs (`logs:CreateLogGroup`, `logs:CreateLogStream`, `logs:PutLogEvents`)—which also ensures `/aws/lambda/${DEV_LAMBDA_NAME}` already exists when cleanup deletes it. If you also want to verify `iam:PassRole` restrictions directly, trying to pass `${DEV_ROLE_NAME}` to a non-Lambda service or passing a non-`dev-*` role to Lambda fails immediately with `AccessDeniedException`.)*
+*(Note: `lambda:GetFunction` is included in `AllowDevLambdaFunctions` because `aws lambda wait function-active-v2` polls the `GetFunction` API. Polling `filter-log-events` avoids the async delivery race right after a cold-start invocation and proves the Lambda execution role actually delivered logs (`logs:CreateLogGroup`, `logs:CreateLogStream`, `logs:PutLogEvents`)—which also ensures `/aws/lambda/${DEV_LAMBDA_NAME}` already exists when cleanup deletes it.)*
+
+**Test E: Prove `lambda:CreateFunction` Still Fails Without `iam:PassRole`**
+
+Having `lambda:CreateFunction` alone is **not** enough to deploy a Lambda function that uses an execution role—IAM separately checks `iam:PassRole` on the target role resource (`${DEV_ROLE_NAME}`). To verify this live, create a temporary `v2` of `${DELEGATION_POLICY_ARN}` with the `AllowPassDevRolesToLambda` statement removed:
+
+```bash
+# Test E (Step 1): Same delegation policy as dev-delegation.json, WITHOUT iam:PassRole
+cat <<EOF > dev-delegation-nopass.json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowCreateAndModifyRolesOnlyWithBoundary",
+      "Effect": "Allow",
+      "Action": [
+        "iam:CreateRole",
+        "iam:AttachRolePolicy",
+        "iam:DetachRolePolicy",
+        "iam:PutRolePolicy",
+        "iam:DeleteRolePolicy"
+      ],
+      "Resource": "arn:aws:iam::${ACCOUNT_ID}:role/dev-*",
+      "Condition": {
+        "StringEquals": {
+          "iam:PermissionsBoundary": "${DEV_BOUNDARY_ARN}"
+        }
+      }
+    },
+    {
+      "Sid": "AllowDevLambdaFunctions",
+      "Effect": "Allow",
+      "Action": [
+        "lambda:CreateFunction",
+        "lambda:GetFunction",
+        "lambda:InvokeFunction",
+        "lambda:DeleteFunction"
+      ],
+      "Resource": "arn:aws:lambda:*:${ACCOUNT_ID}:function:dev-*"
+    },
+    {
+      "Sid": "DenyTamperingWithBoundary",
+      "Effect": "Deny",
+      "Action": [
+        "iam:DeleteRolePermissionsBoundary",
+        "iam:PutRolePermissionsBoundary",
+        "iam:CreatePolicyVersion",
+        "iam:DeletePolicy",
+        "iam:SetDefaultPolicyVersion"
+      ],
+      "Resource": [
+        "arn:aws:iam::${ACCOUNT_ID}:role/dev-*",
+        "${DEV_BOUNDARY_ARN}"
+      ]
+    }
+  ]
+}
+EOF
+
+# Test E (Step 2): Publish v2 as the default version and wait for IAM propagation
+aws iam create-policy-version \
+  --policy-arn "${DELEGATION_POLICY_ARN}" \
+  --policy-document file://dev-delegation-nopass.json \
+  --set-as-default \
+  --profile "${ADMIN_PROFILE}"
+
+sleep 10
+
+# Test E (Step 3): Try creating a dev-* Lambda function -> FAILS on iam:PassRole!
+aws lambda create-function \
+  --function-name dev-nopass-test \
+  --runtime python3.12 \
+  --role "arn:aws:iam::${ACCOUNT_ID}:role/${DEV_ROLE_NAME}" \
+  --handler index.handler \
+  --zip-file fileb://lambda.zip \
+  --region "${REGION}" \
+  --profile "${ROLE_PROFILE}"
+```
+
+**Expected Output for Test E:**
+
+```text
+An error occurred (AccessDeniedException) when calling the CreateFunction operation: User: arn:aws:sts::123456789012:assumed-role/AppBackendRole/botocore-session-1798630719 is not authorized to perform: iam:PassRole on resource: arn:aws:iam::123456789012:role/dev-lambda-test-role because no identity-based policy allows the iam:PassRole action
+```
+
+*(Why this matters: `iam:PassRole` is what stops a caller with `lambda:CreateFunction` from attaching any privileged role they shouldn't use. Likewise, trying to pass `${DEV_ROLE_NAME}` to a non-Lambda service or passing a non-`dev-*` role to Lambda fails immediately with `AccessDeniedException`.)*
+
+Restore `v1` as the default version and delete `v2` before moving on (otherwise `aws iam delete-policy` during cleanup fails with `DeleteConflict`):
+
+```bash
+aws iam set-default-policy-version \
+  --policy-arn "${DELEGATION_POLICY_ARN}" \
+  --version-id v1 \
+  --profile "${ADMIN_PROFILE}"
+
+aws iam delete-policy-version \
+  --policy-arn "${DELEGATION_POLICY_ARN}" \
+  --version-id v2 \
+  --profile "${ADMIN_PROFILE}"
+```
 
 Clean up Step 1.5 before starting Lab 2:
 
@@ -649,7 +748,7 @@ aws iam delete-policy \
   --policy-arn "${DEV_BOUNDARY_ARN}" \
   --profile "${ADMIN_PROFILE}"
 
-rm -f dev-app-boundary.json dev-delegation.json lambda-trust.json index.py lambda.zip response.json
+rm -f dev-app-boundary.json dev-delegation.json dev-delegation-nopass.json lambda-trust.json index.py lambda.zip response.json
 ```
 
 ---
