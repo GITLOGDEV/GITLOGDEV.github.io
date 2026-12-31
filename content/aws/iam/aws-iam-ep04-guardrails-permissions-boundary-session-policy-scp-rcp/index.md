@@ -861,13 +861,13 @@ Once a company grows beyond a single AWS account into **AWS Organizations**, loc
 
 Real enterprises do not deploy SCPs just to block an S3 bucket. In production, Organizations teams rely on **three foundational SCP guardrails** to protect against catastrophic incidents:
 
-1. **Region Restriction:** Allow regional operations only in approved business regions (for example, `us-east-1`). This prevents developers from accidentally spinning up forgotten resources in the wrong region, stops attackers with leaked credentials from launching GPU crypto-mining instances in obscure regions, and enforces data residency compliance.
+1. **Region Restriction:** Allow regional operations only in approved business regions (for example, `ap-southeast-2`, Sydney). This prevents developers from accidentally spinning up forgotten resources in the wrong region, stops attackers with leaked credentials from launching GPU crypto-mining instances in obscure regions, and enforces data residency compliance.
 2. **Protect Audit & Organization Boundaries:** Explicitly deny `cloudtrail:StopLogging`, `cloudtrail:DeleteTrail`, and `organizations:LeaveOrganization` so a member-account administrator—or a compromised credential—cannot disable the audit black box or detach the account from Organization governance.
 3. **Deny Member Account Root User:** Deny all actions when `"aws:PrincipalArn": "arn:aws:iam::*:root"` matches inside a `Condition` block. *(Important distinction: `:root` inside a `Condition` targets the email-signed-in Root User specifically, unlike `:root` in a Role Trust Policy which delegates to the entire AWS account.)* Day-to-day operations run exclusively through SSO or IAM Roles; in an extreme break-glass emergency, the Management Account can temporarily detach the SCP.
 
 #### Hands-On Lab: Production Region Restriction SCP (AWS Organizations CLI)
 
-This zero-cost, zero-resource-residue CLI lab deploys a production-style **Region Restriction SCP** (Template A — no `Principal`) that locks regional AWS API calls to `us-east-1` while allowlisting common global services via `NotAction` (IAM, Organizations, STS, Route 53, CloudFront, Billing, Support, etc.) so member-account Console and global APIs continue working. *(In full enterprise deployments, expand the `NotAction` allowlist to match the complete AWS global services reference.)*
+This zero-cost, zero-resource-residue CLI lab deploys a production-style **Region Restriction SCP** (Template A — no `Principal`) that locks regional AWS API calls to `ap-southeast-2` (Sydney) while allowlisting common global services via `NotAction` (IAM, Organizations, STS, Route 53, CloudFront, Billing, Support, etc.) so member-account Console and global APIs continue working. *(In full enterprise deployments, expand the `NotAction` allowlist to match the complete AWS global services reference.)*
 
 > **Lab Placeholders (Sanitized):**
 > * `mgmt-admin`: CLI profile with admin access in the **Management Account** (e.g., `111122223333`).
@@ -906,7 +906,7 @@ cat <<'EOF' > scp-region-restriction.json
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "DenyAllOutsideUSEast1",
+      "Sid": "DenyAllOutsideAPSoutheast2",
       "Effect": "Deny",
       "NotAction": [
         "account:*",
@@ -935,7 +935,7 @@ cat <<'EOF' > scp-region-restriction.json
       "Condition": {
         "StringNotEquals": {
           "aws:RequestedRegion": [
-            "us-east-1"
+            "ap-southeast-2"
           ]
         }
       }
@@ -948,8 +948,8 @@ MEMBER_ACCOUNT_ID="222233334444"
 
 # Create the SCP and capture its Policy ID
 SCP_ID=$(aws organizations create-policy \
-  --name "DenyOutsideUSEast1" \
-  --description "Restrict regional AWS operations to us-east-1 only" \
+  --name "DenyOutsideAPSoutheast2" \
+  --description "Restrict regional AWS operations to ap-southeast-2 (Sydney) only" \
   --type SERVICE_CONTROL_POLICY \
   --content file://scp-region-restriction.json \
   --query 'Policy.PolicySummary.Id' \
@@ -971,16 +971,16 @@ aws organizations list-policies-for-target \
   --profile mgmt-admin
 ```
 
-**Verify:** The output lists `DenyOutsideUSEast1` alongside the AWS-managed default `FullAWSAccess`.
+**Verify:** The output lists `DenyOutsideAPSoutheast2` alongside the AWS-managed default `FullAWSAccess`.
 
 ##### Step 3: Test Allow vs. Explicit Deny as a Member Account `AdministratorAccess` Identity
 
 Use read-only `dynamodb list-tables`—it creates **zero cloud resources**, incurs **\$0 cost**, avoids S3 bucket-name collisions, and returns an unmistakable SCP error:
 
 ```bash
-# 1. Allowed region (us-east-1) -> SUCCEEDS
+# 1. Allowed region (ap-southeast-2, Sydney) -> SUCCEEDS
 aws dynamodb list-tables \
-  --region us-east-1 \
+  --region ap-southeast-2 \
   --profile member-admin
 
 # 2. Disallowed region (ap-northeast-1, Tokyo) -> BLOCKED even with AdministratorAccess
@@ -991,8 +991,8 @@ aws dynamodb list-tables \
 
 **Expected Output:**
 
-* `us-east-1` returns `{"TableNames": []}` (allowed).
-* `ap-northeast-1` fails with an `AccessDeniedException` explicitly citing the Service Control Policy:
+* `ap-southeast-2` (Sydney) returns `{"TableNames": []}` (allowed).
+* `ap-northeast-1` (Tokyo) fails with an `AccessDeniedException` explicitly citing the Service Control Policy:
 
 ```text
 <PASTE_REAL_OUTPUT>
