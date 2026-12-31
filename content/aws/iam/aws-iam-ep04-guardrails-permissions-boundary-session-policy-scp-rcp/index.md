@@ -865,7 +865,7 @@ Real enterprises do not deploy SCPs just to block an S3 bucket. In production, O
 2. **Protect Audit & Organization Boundaries:** Explicitly deny `cloudtrail:StopLogging`, `cloudtrail:DeleteTrail`, and `organizations:LeaveOrganization` so a member-account administrator—or a compromised credential—cannot disable the audit black box or detach the account from Organization governance.
 3. **Deny Member Account Root User:** Deny all actions when `"aws:PrincipalArn": "arn:aws:iam::*:root"` matches inside a `Condition` block. *(Important distinction: `:root` inside a `Condition` targets the email-signed-in Root User specifically, unlike `:root` in a Role Trust Policy which delegates to the entire AWS account.)* Day-to-day operations run exclusively through SSO or IAM Roles; in an extreme break-glass emergency, the Management Account can temporarily detach the SCP.
 
-#### Hands-On Lab: Production Region Restriction SCP (AWS Organizations CLI)
+#### Hands-On SCP Lab 1: Region Restriction (`ap-southeast-2`, Sydney)
 
 This zero-cost, zero-resource-residue CLI lab deploys a production-style **Region Restriction SCP** (Template A — no `Principal`) that locks regional AWS API calls to `ap-southeast-2` (Sydney) while allowlisting common global services via `NotAction` (IAM, Organizations, STS, Route 53, CloudFront, Billing, Support, etc.) so member-account Console and global APIs continue working. *(In full enterprise deployments, expand the `NotAction` allowlist to match the complete AWS global services reference.)*
 
@@ -1017,6 +1017,214 @@ rm -f scp-region-restriction.json
 ```
 
 **Verify:** Re-run `aws dynamodb list-tables --region ap-northeast-1 --profile member-admin` in the Member Account—it immediately recovers and returns `{"TableNames": []}`.
+
+---
+
+#### Hands-On SCP Lab 2: Protect Audit & Organization Boundaries
+
+This lab deploys the second guardrail in the SCP Golden Trio: blocking `cloudtrail:StopLogging`, `cloudtrail:DeleteTrail`, and `organizations:LeaveOrganization` across a Member Account. Because AWS evaluates **SCP Explicit Deny before checking whether a target resource exists**, we can prove CloudTrail protection against a non-existent trail name—creating **zero cloud resources** and incurring **\$0 cost**.
+
+*(Reuses `MEMBER_ACCOUNT_ID="222233334444"`, `mgmt-admin`, and `member-admin` from SCP Lab 1.)*
+
+##### Step 1: Create and Attach the Audit & Org Protection SCP (Management Account)
+
+```bash
+cat <<'EOF' > scp-protect-audit-org.json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ProtectAuditAndOrgBoundaries",
+      "Effect": "Deny",
+      "Action": [
+        "cloudtrail:StopLogging",
+        "cloudtrail:DeleteTrail",
+        "organizations:LeaveOrganization"
+      ],
+      "Resource": "*"
+    }
+  ]
+}
+EOF
+
+MEMBER_ACCOUNT_ID="222233334444"
+
+# Create the SCP and capture its Policy ID
+AUDIT_SCP_ID=$(aws organizations create-policy \
+  --name "ProtectAuditAndOrgBoundaries" \
+  --description "Prevent member accounts from disabling CloudTrail or leaving AWS Organizations" \
+  --type SERVICE_CONTROL_POLICY \
+  --content file://scp-protect-audit-org.json \
+  --query 'Policy.PolicySummary.Id' \
+  --output text \
+  --profile mgmt-admin)
+
+echo "Created Audit/Org SCP ID: ${AUDIT_SCP_ID}"
+
+# Attach ONLY to the target Member Account
+aws organizations attach-policy \
+  --policy-id "${AUDIT_SCP_ID}" \
+  --target-id "${MEMBER_ACCOUNT_ID}" \
+  --profile mgmt-admin
+
+# Verify attachment BEFORE running any leave-organization test
+aws organizations list-policies-for-target \
+  --target-id "${MEMBER_ACCOUNT_ID}" \
+  --filter SERVICE_CONTROL_POLICY \
+  --profile mgmt-admin
+```
+
+**Verify:** Confirm `ProtectAuditAndOrgBoundaries` appears in `list-policies-for-target` before proceeding to Step 2.
+
+##### Step 2: Test Explicit Deny as a Member Account `AdministratorAccess` Identity
+
+```bash
+# 1. Try stopping a CloudTrail trail -> BLOCKED by SCP BEFORE AWS checks if the trail exists
+aws cloudtrail stop-logging \
+  --name "non-existent-trail-test" \
+  --region ap-southeast-2 \
+  --profile member-admin
+
+# 2. Try deleting a CloudTrail trail -> BLOCKED by SCP
+aws cloudtrail delete-trail \
+  --name "non-existent-trail-test" \
+  --region ap-southeast-2 \
+  --profile member-admin
+
+# 3. Try leaving AWS Organizations -> BLOCKED by SCP
+#    (Safety note: ONLY run this after confirming ProtectAuditAndOrgBoundaries is attached!)
+aws organizations leave-organization \
+  --profile member-admin
+```
+
+**Expected Output:**
+
+All three commands fail immediately with `AccessDeniedException` explicitly citing a Service Control Policy (not `TrailNotFoundException`):
+
+```text
+<PASTE_REAL_OUTPUT>
+```
+
+##### Step 3: Clean Up (Management Account)
+
+```bash
+# 1. Detach the SCP from the Member Account
+aws organizations detach-policy \
+  --policy-id "${AUDIT_SCP_ID}" \
+  --target-id "${MEMBER_ACCOUNT_ID}" \
+  --profile mgmt-admin
+
+# 2. Delete the SCP
+aws organizations delete-policy \
+  --policy-id "${AUDIT_SCP_ID}" \
+  --profile mgmt-admin
+
+# 3. Remove the local JSON file
+rm -f scp-protect-audit-org.json
+```
+
+**Verify:** Re-run `aws cloudtrail stop-logging --name "non-existent-trail-test" --region ap-southeast-2 --profile member-admin`—it now passes IAM/SCP evaluation and returns `TrailNotFoundException` instead of `AccessDeniedException`. *(Do **not** re-run `leave-organization` after detaching the SCP.)*
+
+---
+
+#### Hands-On SCP Lab 3: Deny Member Account Root User
+
+This lab deploys the third guardrail in the SCP Golden Trio: blocking **all API calls** made by a Member Account's Root User while leaving day-to-day IAM Roles / SSO (`member-admin`) completely unaffected.
+
+> **Critical Policy Gotcha (`StringLike` vs. `StringEquals`):**
+> Because `"arn:aws:iam::*:root"` contains a wildcard (`*`) for the account ID, you **must** use `StringLike`. If you mistakenly write `StringEquals`, AWS treats `*` as a literal character and the Deny statement will **never** match any Root User.
+
+##### Step 1: Create and Attach the Deny-Root SCP (Management Account)
+
+```bash
+cat <<'EOF' > scp-deny-root-user.json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "DenyMemberAccountRootUser",
+      "Effect": "Deny",
+      "Action": "*",
+      "Resource": "*",
+      "Condition": {
+        "StringLike": {
+          "aws:PrincipalArn": [
+            "arn:aws:iam::*:root"
+          ]
+        }
+      }
+    }
+  ]
+}
+EOF
+
+MEMBER_ACCOUNT_ID="222233334444"
+
+# Create the SCP and capture its Policy ID
+ROOT_SCP_ID=$(aws organizations create-policy \
+  --name "DenyMemberRootUser" \
+  --description "Deny all actions by member account root users" \
+  --type SERVICE_CONTROL_POLICY \
+  --content file://scp-deny-root-user.json \
+  --query 'Policy.PolicySummary.Id' \
+  --output text \
+  --profile mgmt-admin)
+
+echo "Created Deny-Root SCP ID: ${ROOT_SCP_ID}"
+
+# Attach ONLY to the target Member Account
+aws organizations attach-policy \
+  --policy-id "${ROOT_SCP_ID}" \
+  --target-id "${MEMBER_ACCOUNT_ID}" \
+  --profile mgmt-admin
+
+# Verify attachment
+aws organizations list-policies-for-target \
+  --target-id "${MEMBER_ACCOUNT_ID}" \
+  --filter SERVICE_CONTROL_POLICY \
+  --profile mgmt-admin
+```
+
+##### Step 2: Verify Normal IAM Admin Still Works While Member Account Root Is Blocked
+
+1. **Confirm day-to-day IAM / SSO Admin (`member-admin`) is NOT impacted** — proving `:root` inside `Condition` (`aws:PrincipalArn`) targets **only** the Root User, unlike `:root` in a Trust Policy:
+
+```bash
+# Both commands SUCCEED as member-admin (IAM Role / SSO / IAM User)
+aws sts get-caller-identity --profile member-admin
+aws dynamodb list-tables --region ap-southeast-2 --profile member-admin
+```
+
+2. **Verify Member Account Root User is blocked (Console — No Root Access Keys Needed):**
+   * Do **not** create long-lived Root access keys just to test this lab.
+   * Sign in to the AWS Console using the Member Account's **Root User email & password**, then open **S3**, **IAM**, or **DynamoDB** (or run `aws dynamodb list-tables --region ap-southeast-2` inside **AWS CloudShell** as Root).
+   * Console sign-in loads the UI shell, but **every AWS API call** fails immediately with an Explicit Deny from the Service Control Policy:
+
+```text
+<PASTE_REAL_OUTPUT>
+```
+
+##### Step 3: Break-Glass Recovery & Clean Up (Management Account)
+
+If a Member Account ever needs emergency Root access, the Management Account can temporarily detach the SCP at any time:
+
+```bash
+# 1. Detach the SCP from the Member Account (break-glass restore)
+aws organizations detach-policy \
+  --policy-id "${ROOT_SCP_ID}" \
+  --target-id "${MEMBER_ACCOUNT_ID}" \
+  --profile mgmt-admin
+
+# 2. Delete the SCP
+aws organizations delete-policy \
+  --policy-id "${ROOT_SCP_ID}" \
+  --profile mgmt-admin
+
+# 3. Remove the local JSON file
+rm -f scp-deny-root-user.json
+```
+
+**Verify:** Refresh the Member Account Root User console (or re-run the CloudShell command)—access is restored immediately, proving Management Account break-glass recovery.
 
 ---
 
