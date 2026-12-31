@@ -7,7 +7,7 @@ author: "DevOps Engineer"
 showToc: true
 TocOpen: true
 draft: false
-summary: "Episode 4 of the AWS IAM series (Policy Finale): why guardrails exist in production, hands-on single-account CLI labs for Permissions Boundaries and Session Policies, a Python multi-tenant SaaS example, a production Region Restriction SCP CLI lab in AWS Organizations, SCP vs. RCP, and the complete IAM policy evaluation funnel."
+summary: "Episode 4 of the AWS IAM series (Policy Finale): why guardrails exist in production, hands-on single-account CLI labs for Permissions Boundaries and Session Policies, a Python multi-tenant SaaS example, production SCP and RCP CLI labs in AWS Organizations, SCP vs. RCP, and the complete IAM policy evaluation funnel."
 ---
 
 ## Official Documentation & Series Links
@@ -39,7 +39,7 @@ In **EP04**, we close out the IAM Policy series by covering all **four productio
 | **Permissions Boundary** | Single IAM User or Role | **Template A** *(No `Principal`)* | Neither | **Yes (Lab 1 — Single Account)** |
 | **Session Policy** | Single `ASIA...` STS session | **Template A** *(No `Principal`)* | Neither | **Yes (Lab 2 — Single Account)** |
 | **SCP** *(Service Control Policy)* | Organization / OU / Member Account **identities** | **Template A** *(No `Principal`)* | **Organizations only** *(No SSO needed)* | **Yes (Section 5 — Organizations)** |
-| **RCP** *(Resource Control Policy)* | Organization / OU / Member Account **resources** | **Template B** *(Requires `Principal`)* | **Organizations only** *(No SSO needed)* | Architecture + JSON |
+| **RCP** *(Resource Control Policy)* | Organization / OU / Member Account **resources** | **Template B** *(Requires `Principal`)* | **Organizations only** *(No SSO needed)* | **Yes (Section 5 — Organizations)** |
 
 ---
 
@@ -1231,45 +1231,360 @@ rm -f scp-deny-root-user.json
 ### Guardrail #4: RCP (Resource Control Policy — Protecting Your Vault)
 
 * **Why SCP isn't enough (The External Blind Spot):** SCPs only govern *your organization's identities*. Suppose a developer accidentally misconfigures an S3 bucket policy with `"Principal": "*"` (public access) or grants access to an external account. When an **external attacker or anonymous user** downloads files via the bucket URL (`https://<bucket>.s3.us-east-1.amazonaws.com/secret.txt`) or `--no-sign-request`, **that request never passes through your organization's SCP**.
-* **How RCP closes the gap:** An **RCP** attaches a central, non-removable ceiling to **every supported resource** (S3, SQS, KMS, STS, Secrets Manager, etc.) across your member accounts.
+* **How RCP closes the gap:** An **RCP** attaches a central, non-removable ceiling to **every supported resource** (S3, SQS, KMS, STS, Secrets Manager, etc.) across your member accounts. Every RCP uses **Template B** and requires `"Principal": "*"`.
 * **Closing the EP03 loop:** In EP03, we wrote an HTTPS-only Explicit Deny on *one* S3 bucket. With an RCP, Security writes that rule **once** at the Organization level, and it automatically enforces HTTPS-only and blocks external organizations across 500 existing buckets—plus the 501st bucket created tomorrow.
 
-**Production RCP Example (Template B — Requires `"Principal": "*"`):** Enforce HTTPS-only and block non-organization access on all S3 buckets across member accounts:
+#### Production RCP Labs Overview
 
-```json
+| Lab | Production Defense | Protected Service | Core `Condition` | Accounts Needed |
+| :--- | :--- | :--- | :--- | :--- |
+| **RCP Lab 1** | Cross-Org Data Perimeter *(stops accidental external S3 bucket policies)* | `s3:*` | `aws:PrincipalOrgID` | 2 Orgs *(with external account)* |
+| **RCP Lab 2** | Org-Wide Encryption in Transit *(blocks plaintext HTTP)* | `s3:*` | `aws:SecureTransport` | 1 Org *(zero new resources)* |
+| **RCP Lab 3** | Cross-Org Entry Guardrail *(stops accidental external Role Trust Policies)* | `sts:AssumeRole` | `aws:PrincipalOrgID` | 2 Orgs *(with external account)* |
+
+> **Shared Prerequisites & Sanitized Placeholders:**
+> * `mgmt-admin`: Admin CLI profile in your **Management Account** (e.g., `111122223333`).
+> * `member-admin`: Admin CLI profile in your **Member Account** (`222233334444`).
+> * `external-admin`: Admin CLI profile in an **external AWS Organization account** (`999988887777`) with `s3:GetObject` and `sts:AssumeRole` permissions.
+> * `ORG_ID`: Your Organization ID (`o-xxxxxxxxxx`), retrieved via `aws organizations describe-organization --query 'Organization.Id' --output text --profile mgmt-admin`.
+
+If your Organization has not enabled RCPs yet, enable `RESOURCE_CONTROL_POLICY` once from the Management Account (skip if already enabled):
+
+```bash
+# Retrieve your Root ID (r-xxxx) and enable RESOURCE_CONTROL_POLICY
+aws organizations list-roots --profile mgmt-admin
+
+aws organizations enable-policy-type \
+  --root-id "<ROOT_ID_r-xxxx>" \
+  --policy-type RESOURCE_CONTROL_POLICY \
+  --profile mgmt-admin
+```
+
+---
+
+#### Hands-On RCP Lab 1: Cross-Org Data Perimeter — Block External Account S3 Access
+
+**What this proves:** Even when a Member Account's S3 bucket policy explicitly allows an external AWS account, attaching an Organization-level RCP immediately blocks external access **without touching the bucket policy**, while keeping internal Organization access working normally.
+
+##### Step 1: Create a Bucket and Simulate an Accidental External Bucket Policy (`member-admin`)
+
+```bash
+BUCKET="ep04-rcp-s3-lab-222233334444"
+EXTERNAL_ACCOUNT_ID="999988887777"
+
+aws s3 mb "s3://${BUCKET}" --region us-east-1 --profile member-admin
+echo "internal-company-data=confidential" > data.txt
+aws s3 cp data.txt "s3://${BUCKET}/data.txt" --profile member-admin
+
+cat <<EOF > bucket-allow-external.json
 {
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "EnforceHTTPSOnlyOrgWide",
-      "Effect": "Deny",
-      "Principal": "*",
-      "Action": "s3:*",
-      "Resource": "*",
-      "Condition": {
-        "BoolIfExists": {
-          "aws:SecureTransport": "false"
-        }
-      }
-    },
+      "Sid": "AccidentalExternalAccess",
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": "arn:aws:iam::${EXTERNAL_ACCOUNT_ID}:root"
+      },
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::${BUCKET}/*"
+    }
+  ]
+}
+EOF
+
+aws s3api put-bucket-policy \
+  --bucket "${BUCKET}" \
+  --policy file://bucket-allow-external.json \
+  --profile member-admin
+```
+
+##### Step 2: Baseline — Before RCP, the External Account Reads the File (`external-admin`)
+
+```bash
+aws s3api get-object \
+  --bucket "ep04-rcp-s3-lab-222233334444" \
+  --key data.txt \
+  stolen.txt \
+  --profile external-admin && cat stolen.txt
+```
+
+**Expected Output:** Prints `internal-company-data=confidential`.
+
+##### Step 3: Attach the S3 Org Boundary RCP from the Management Account (`mgmt-admin`)
+
+```bash
+MEMBER_ACCOUNT_ID="222233334444"
+ORG_ID="o-xxxxxxxxxx"
+
+cat <<EOF > rcp-s3-org-boundary.json
+{
+  "Version": "2012-10-17",
+  "Statement": [
     {
-      "Sid": "DenyExternalOrgS3Access",
+      "Sid": "EnforceOrgDataPerimeterOnS3",
       "Effect": "Deny",
       "Principal": "*",
       "Action": "s3:*",
       "Resource": "*",
       "Condition": {
-        "StringNotEquals": {
-          "aws:PrincipalOrgID": "o-xxxxxxxxxx"
+        "StringNotEqualsIfExists": {
+          "aws:PrincipalOrgID": "${ORG_ID}"
         },
-        "BoolIfExists": {
+        "Bool": {
           "aws:PrincipalIsAWSService": "false"
         }
       }
     }
   ]
 }
+EOF
+
+RCP_S3_ORG_ID=$(aws organizations create-policy \
+  --name "EnforceS3OrgBoundary" \
+  --description "Deny S3 access from principals outside the AWS Organization" \
+  --type RESOURCE_CONTROL_POLICY \
+  --content file://rcp-s3-org-boundary.json \
+  --query 'Policy.PolicySummary.Id' \
+  --output text \
+  --profile mgmt-admin)
+
+aws organizations attach-policy \
+  --policy-id "${RCP_S3_ORG_ID}" \
+  --target-id "${MEMBER_ACCOUNT_ID}" \
+  --profile mgmt-admin
 ```
+
+##### Step 4: Verify External Account Is Blocked While Internal Member Account Succeeds
+
+Wait ~10 seconds for propagation, then run both checks:
+
+```bash
+# 1. External account tries again -> BLOCKED (explicit deny in a resource control policy)
+aws s3api get-object \
+  --bucket "ep04-rcp-s3-lab-222233334444" \
+  --key data.txt \
+  stolen-again.txt \
+  --profile external-admin
+
+# 2. Internal member account reads the same object -> SUCCEEDS
+aws s3 cp "s3://ep04-rcp-s3-lab-222233334444/data.txt" - --profile member-admin
+```
+
+**Expected Output (External Account Blocked):**
+
+```text
+<PASTE_REAL_OUTPUT>
+```
+
+##### Step 5: Clean Up RCP Lab 1
+
+```bash
+aws organizations detach-policy --policy-id "${RCP_S3_ORG_ID}" --target-id "${MEMBER_ACCOUNT_ID}" --profile mgmt-admin
+aws organizations delete-policy --policy-id "${RCP_S3_ORG_ID}" --profile mgmt-admin
+
+aws s3 rm "s3://${BUCKET}/data.txt" --profile member-admin
+aws s3 rb "s3://${BUCKET}" --profile member-admin
+rm -f data.txt stolen.txt stolen-again.txt bucket-allow-external.json rcp-s3-org-boundary.json
+```
+
+---
+
+#### Hands-On RCP Lab 2: Org-Wide Encryption in Transit — Block Plaintext HTTP to S3
+
+**What this proves:** Without modifying any bucket policy—and without needing an external account—forcing a plaintext HTTP request via `--endpoint-url http://...` gets blocked by the RCP even when called by a Member Account `AdministratorAccess` identity.
+
+##### Step 1: Create and Attach the S3 HTTPS-Only RCP (`mgmt-admin`)
+
+```bash
+MEMBER_ACCOUNT_ID="222233334444"
+
+cat <<'EOF' > rcp-s3-https.json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "EnforceHTTPSOnS3",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "s3:*",
+      "Resource": "*",
+      "Condition": {
+        "Bool": {
+          "aws:SecureTransport": "false"
+        }
+      }
+    }
+  ]
+}
+EOF
+
+RCP_HTTPS_ID=$(aws organizations create-policy \
+  --name "EnforceS3HTTPS" \
+  --description "Deny non-HTTPS requests to S3 resources" \
+  --type RESOURCE_CONTROL_POLICY \
+  --content file://rcp-s3-https.json \
+  --query 'Policy.PolicySummary.Id' \
+  --output text \
+  --profile mgmt-admin)
+
+aws organizations attach-policy \
+  --policy-id "${RCP_HTTPS_ID}" \
+  --target-id "${MEMBER_ACCOUNT_ID}" \
+  --profile mgmt-admin
+```
+
+##### Step 2: Compare HTTPS vs. Plaintext HTTP (`member-admin`)
+
+Pick any existing S3 bucket in the Member Account (replace `<EXISTING_BUCKET>`):
+
+```bash
+BUCKET="<EXISTING_BUCKET>"
+
+# 1. Default HTTPS -> SUCCEEDS
+aws s3api list-objects-v2 \
+  --bucket "${BUCKET}" \
+  --region us-east-1 \
+  --profile member-admin
+
+# 2. Forced plaintext HTTP -> BLOCKED (explicit deny in a resource control policy)
+aws s3api list-objects-v2 \
+  --bucket "${BUCKET}" \
+  --region us-east-1 \
+  --endpoint-url http://s3.us-east-1.amazonaws.com \
+  --profile member-admin
+```
+
+**Expected Output (Plaintext HTTP Blocked):**
+
+```text
+<PASTE_REAL_OUTPUT>
+```
+
+##### Step 3: Clean Up RCP Lab 2
+
+```bash
+aws organizations detach-policy --policy-id "${RCP_HTTPS_ID}" --target-id "${MEMBER_ACCOUNT_ID}" --profile mgmt-admin
+aws organizations delete-policy --policy-id "${RCP_HTTPS_ID}" --profile mgmt-admin
+rm -f rcp-s3-https.json
+```
+
+---
+
+#### Hands-On RCP Lab 3: Cross-Org Entry Guardrail — Block External Account `sts:AssumeRole`
+
+**What this proves:** RCPs protect more than S3 data planes—they also guard the **STS entry point**. Even if a Member Account IAM Role's Trust Policy accidentally grants `sts:AssumeRole` to an external account, an STS Org Boundary RCP stops the external caller from minting temporary credentials.
+
+##### Step 1: Create a Test Role Allowing an External Account (`member-admin`)
+
+```bash
+EXTERNAL_ACCOUNT_ID="999988887777"
+
+cat <<EOF > trust-allow-external.json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AccidentalExternalTrust",
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": "arn:aws:iam::${EXTERNAL_ACCOUNT_ID}:root"
+      },
+      "Action": "sts:AssumeRole"
+    }
+  ]
+}
+EOF
+
+aws iam create-role \
+  --role-name ExternalTestRole \
+  --assume-role-policy-document file://trust-allow-external.json \
+  --profile member-admin
+```
+
+##### Step 2: Baseline — Before RCP, the External Account Assumes the Role (`external-admin`)
+
+```bash
+aws sts assume-role \
+  --role-arn "arn:aws:iam::222233334444:role/ExternalTestRole" \
+  --role-session-name external-test \
+  --profile external-admin
+```
+
+**Expected Output:** Succeeds and returns JSON containing temporary `ASIA...` credentials.
+
+##### Step 3: Attach the STS Org Boundary RCP (`mgmt-admin`)
+
+```bash
+MEMBER_ACCOUNT_ID="222233334444"
+ORG_ID="o-xxxxxxxxxx"
+
+cat <<EOF > rcp-sts-org-boundary.json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "EnforceOrgBoundaryOnSTS",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "sts:AssumeRole",
+      "Resource": "*",
+      "Condition": {
+        "StringNotEqualsIfExists": {
+          "aws:PrincipalOrgID": "${ORG_ID}"
+        },
+        "Bool": {
+          "aws:PrincipalIsAWSService": "false"
+        }
+      }
+    }
+  ]
+}
+EOF
+
+RCP_STS_ORG_ID=$(aws organizations create-policy \
+  --name "EnforceSTSOrgBoundary" \
+  --description "Deny sts:AssumeRole from principals outside the AWS Organization" \
+  --type RESOURCE_CONTROL_POLICY \
+  --content file://rcp-sts-org-boundary.json \
+  --query 'Policy.PolicySummary.Id' \
+  --output text \
+  --profile mgmt-admin)
+
+aws organizations attach-policy \
+  --policy-id "${RCP_STS_ORG_ID}" \
+  --target-id "${MEMBER_ACCOUNT_ID}" \
+  --profile mgmt-admin
+```
+
+##### Step 4: Without Touching the Trust Policy, External `AssumeRole` Is Blocked (`external-admin`)
+
+Wait ~10 seconds for propagation, then retry:
+
+```bash
+aws sts assume-role \
+  --role-arn "arn:aws:iam::222233334444:role/ExternalTestRole" \
+  --role-session-name external-test-blocked \
+  --profile external-admin
+```
+
+**Expected Output:** Fails with `An error occurred (AccessDenied) when calling the AssumeRole operation: ... with an explicit deny in a resource control policy`:
+
+```text
+<PASTE_REAL_OUTPUT>
+```
+
+##### Step 5: Clean Up RCP Lab 3
+
+```bash
+aws organizations detach-policy --policy-id "${RCP_STS_ORG_ID}" --target-id "${MEMBER_ACCOUNT_ID}" --profile mgmt-admin
+aws organizations delete-policy --policy-id "${RCP_STS_ORG_ID}" --profile mgmt-admin
+
+aws iam delete-role --role-name ExternalTestRole --profile member-admin
+rm -f trust-allow-external.json rcp-sts-org-boundary.json
+```
+
+> **Production Quota Tip:** In real enterprise deployments, **RCP Lab 1** and **RCP Lab 3** are typically consolidated into a single RCP JSON (`"Action": ["s3:*", "sts:AssumeRole", "kms:*", "sqs:*", "secretsmanager:*"]`) to stay within AWS Organizations' quota of **4 custom RCPs per OU/account** (5 total including `RCPFullAWSAccess`). Splitting them into focused labs makes it easier to observe exactly which layer each guardrail intercepts.
 
 ### Side-by-Side: SCP vs. RCP
 
