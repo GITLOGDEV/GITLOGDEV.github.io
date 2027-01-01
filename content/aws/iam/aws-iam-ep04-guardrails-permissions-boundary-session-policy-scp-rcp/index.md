@@ -1248,7 +1248,24 @@ rm -f scp-deny-root-user.json
 > * `external-admin`: Admin CLI profile in an **external AWS Organization account** (`999988887777`) with `s3:GetObject` and `sts:AssumeRole` permissions.
 > * `ORG_ID`: Your Organization ID (`o-xxxxxxxxxx`), retrieved via `aws organizations describe-organization --query 'Organization.Id' --output text --profile mgmt-admin`.
 
-If your Organization has not enabled RCPs yet, enable `RESOURCE_CONTROL_POLICY` once from the Management Account (skip if already enabled):
+##### Prerequisite A: Retrieve Your Organization ID (`ORG_ID`)
+
+Run this from your Management Account (or any member account with `organizations:DescribeOrganization` permission) to get your `o-`-prefixed Organization ID and store it directly in `ORG_ID` for Labs 1 and 3:
+
+```bash
+ORG_ID=$(aws organizations describe-organization \
+  --query 'Organization.Id' \
+  --output text \
+  --profile mgmt-admin)
+
+echo "${ORG_ID}"
+```
+
+**Verify:** The output prints a 12-character ID like `o-xxxxxxxxxx`. *(In the AWS Console, you can also find it at **AWS Organizations → Settings → Organization ID**.)*
+
+##### Prerequisite B: Enable RCPs & Temporarily Detach Any Pre-Existing Root RCP
+
+1. **Enable `RESOURCE_CONTROL_POLICY` once** from the Management Account (skip if already enabled):
 
 ```bash
 # Retrieve your Root ID (r-xxxx) and enable RESOURCE_CONTROL_POLICY
@@ -1257,6 +1274,36 @@ aws organizations list-roots --profile mgmt-admin
 aws organizations enable-policy-type \
   --root-id "<ROOT_ID_r-xxxx>" \
   --policy-type RESOURCE_CONTROL_POLICY \
+  --profile mgmt-admin
+```
+
+2. **Check whether your Organization Root already has a default Data Perimeter RCP attached** (for example, a landing-zone or Control Tower policy like `ManagedAccountResourceControlPolicy`). Member accounts inherit Root-level RCPs even if `list-policies-for-target --target-id 222233334444` only shows `RCPFullAWSAccess`—which will cause your baseline external-account test in **RCP Lab 1 Step 2** to fail early with a generic `403 AccessDenied`.
+
+> **Important — Do NOT click "Disable resource control policies":**
+> Disabling the RCP policy type turns off the entire RCP feature for your Organization, so you won't be able to create or attach your lab RCPs. Instead, **temporarily detach** only the pre-existing custom RCP from Root (`<ROOT_ID_r-xxxx>`), leaving `RCPFullAWSAccess` attached and the RCP feature enabled.
+
+```bash
+# 1. Inspect RCPs attached to Root (<ROOT_ID_r-xxxx>)
+aws organizations list-policies-for-target \
+  --target-id "<ROOT_ID_r-xxxx>" \
+  --filter RESOURCE_CONTROL_POLICY \
+  --profile mgmt-admin
+
+# 2. If a custom org-wide RCP (<EXISTING_RCP_ID>) is attached, temporarily detach it before Labs 1 & 3
+aws organizations detach-policy \
+  --policy-id "<EXISTING_RCP_ID>" \
+  --target-id "<ROOT_ID_r-xxxx>" \
+  --profile mgmt-admin
+```
+
+*(Console equivalent: click the custom policy name → **Targets** tab → select **Root** → **Detach**.)*
+
+After finishing the RCP labs, **re-attach** your original Root RCP:
+
+```bash
+aws organizations attach-policy \
+  --policy-id "<EXISTING_RCP_ID>" \
+  --target-id "<ROOT_ID_r-xxxx>" \
   --profile mgmt-admin
 ```
 
@@ -1315,7 +1362,10 @@ aws s3api get-object \
 
 ```bash
 MEMBER_ACCOUNT_ID="222233334444"
-ORG_ID="o-xxxxxxxxxx"
+ORG_ID=$(aws organizations describe-organization \
+  --query 'Organization.Id' \
+  --output text \
+  --profile mgmt-admin)
 
 cat <<EOF > rcp-s3-org-boundary.json
 {
@@ -1517,7 +1567,10 @@ aws sts assume-role \
 
 ```bash
 MEMBER_ACCOUNT_ID="222233334444"
-ORG_ID="o-xxxxxxxxxx"
+ORG_ID=$(aws organizations describe-organization \
+  --query 'Organization.Id' \
+  --output text \
+  --profile mgmt-admin)
 
 cat <<EOF > rcp-sts-org-boundary.json
 {
