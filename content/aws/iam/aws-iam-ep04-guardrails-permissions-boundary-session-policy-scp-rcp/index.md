@@ -1447,7 +1447,50 @@ rm -f data.txt stolen.txt stolen-again.txt bucket-allow-external.json rcp-s3-org
 
 **What this proves:** Without modifying any bucket policy—and without needing an external account—forcing a plaintext HTTP request via `--endpoint-url http://...` gets blocked by the RCP even when called by a Member Account `AdministratorAccess` identity.
 
-##### Step 1: Create and Attach the S3 HTTPS-Only RCP (`mgmt-admin`)
+##### Step 1: Baseline — Before RCP, Both HTTPS and Plaintext HTTP Succeed (`member-admin`)
+
+Pick any existing S3 bucket in `ap-southeast-2` (replace `<EXISTING_BUCKET>`) and confirm that **before** attaching the RCP, both HTTPS and plaintext HTTP requests succeed:
+
+```bash
+BUCKET="<EXISTING_BUCKET>"
+
+# 1. Default HTTPS -> SUCCEEDS
+aws s3api list-objects-v2 \
+  --bucket "${BUCKET}" \
+  --region ap-southeast-2 \
+  --profile member-admin
+
+# 2. Forced plaintext HTTP -> ALSO SUCCEEDS before RCP
+aws s3api list-objects-v2 \
+  --bucket "${BUCKET}" \
+  --region ap-southeast-2 \
+  --endpoint-url http://s3.ap-southeast-2.amazonaws.com \
+  --profile member-admin
+```
+
+**Expected Output (Both Commands Before RCP):** Both return the bucket's object listing JSON:
+
+```json
+{
+    "Contents": [
+        {
+            "Key": "data.txt",
+            "LastModified": "2026-12-31T13:15:58+00:00",
+            "ETag": "\"cc1972bd836380a2264d6b89716988bc\"",
+            "ChecksumAlgorithm": [
+                "CRC64NVME"
+            ],
+            "ChecksumType": "FULL_OBJECT",
+            "Size": 35,
+            "StorageClass": "STANDARD"
+        }
+    ],
+    "RequestCharged": null,
+    "Prefix": ""
+}
+```
+
+##### Step 2: Create and Attach the S3 HTTPS-Only RCP (`mgmt-admin`)
 
 ```bash
 MEMBER_ACCOUNT_ID="222233334444"
@@ -1487,24 +1530,22 @@ aws organizations attach-policy \
   --profile mgmt-admin
 ```
 
-##### Step 2: Compare HTTPS vs. Plaintext HTTP (`member-admin`)
+##### Step 3: After RCP — HTTPS Succeeds While Plaintext HTTP Is Blocked (`member-admin`)
 
-Pick any existing S3 bucket in the Member Account (replace `<EXISTING_BUCKET>`):
+Wait ~10 seconds for propagation, then re-run both commands:
 
 ```bash
-BUCKET="<EXISTING_BUCKET>"
-
 # 1. Default HTTPS -> SUCCEEDS
 aws s3api list-objects-v2 \
   --bucket "${BUCKET}" \
-  --region us-east-1 \
+  --region ap-southeast-2 \
   --profile member-admin
 
 # 2. Forced plaintext HTTP -> BLOCKED (explicit deny in a resource control policy)
 aws s3api list-objects-v2 \
   --bucket "${BUCKET}" \
-  --region us-east-1 \
-  --endpoint-url http://s3.us-east-1.amazonaws.com \
+  --region ap-southeast-2 \
+  --endpoint-url http://s3.ap-southeast-2.amazonaws.com \
   --profile member-admin
 ```
 
@@ -1514,7 +1555,7 @@ aws s3api list-objects-v2 \
 <PASTE_REAL_OUTPUT>
 ```
 
-##### Step 3: Clean Up RCP Lab 2
+##### Step 4: Clean Up RCP Lab 2
 
 ```bash
 aws organizations detach-policy --policy-id "${RCP_HTTPS_ID}" --target-id "${MEMBER_ACCOUNT_ID}" --profile mgmt-admin
