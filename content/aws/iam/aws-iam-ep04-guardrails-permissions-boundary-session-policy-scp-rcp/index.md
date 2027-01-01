@@ -1358,6 +1358,9 @@ aws s3api get-object \
 
 **Expected Output:** Prints `internal-company-data=confidential`.
 
+> **Troubleshooting — Getting `AccessDenied: Access Denied` at Step 2?**
+> If the external account is already denied *before* you attach any lab RCP, your Organization Root (`<ROOT_ID_r-xxxx>`) likely has a default org-wide Data Perimeter RCP attached (such as `ManagedAccountResourceControlPolicy`). Member accounts inherit Root RCPs even if `list-policies-for-target` on `222233334444` only shows `RCPFullAWSAccess`, and AWS intentionally masks the RCP ARN on cross-account S3 errors as plain `Access Denied`. Follow **Prerequisite B** above to temporarily `detach-policy` from `<ROOT_ID_r-xxxx>` (do **not** disable RCPs org-wide), re-run Step 2, and re-attach it after cleanup.
+
 ##### Step 3: Attach the S3 Org Boundary RCP from the Management Account (`mgmt-admin`)
 
 ```bash
@@ -1561,7 +1564,7 @@ aws sts assume-role \
   --profile external-admin
 ```
 
-**Expected Output:** Succeeds and returns JSON containing temporary `ASIA...` credentials.
+**Expected Output:** Succeeds and returns JSON containing temporary `ASIA...` credentials. *(If blocked here before Step 3, check **Prerequisite B**—a pre-existing Root Data Perimeter RCP may already be denying cross-org `sts:*`.)*
 
 ##### Step 3: Attach the STS Org Boundary RCP (`mgmt-admin`)
 
