@@ -69,7 +69,7 @@ Not because a perfectly hardened `AssumeRole + MFA` setup is "broken," but becau
 
 1. **Human Error at Scale:** Keeping 2 users in 1 account 100% locked down is easy. Managing 50 engineers across 20 accounts by hand guarantees someone eventually forgets to strip a direct policy, leaves a bypass in an S3 bucket policy, or forgets to enforce MFA on a newly created role.
 2. **Compliance Overhead of Long-Lived Keys:** Even if an `AKIA...` key can only call `sts:AssumeRole`, security audits (SOC 2, ISO 27001) and tools like AWS Security Hub still flag long-lived static Access Keys and force your team to rotate them on a schedule.
-3. **UX Friction Forces Engineers to Bypass Security:** With `AssumeRole + MFA`, a 1-hour CLI session re-prompts for a 6-digit TOTP code roughly every ~45 minutes. Worse, tools like **Terraform** do not natively share `~/.aws/cli/cache/`, forcing engineers to wrap every command with `aws configure export-credentials` or `aws-vault`. When security hurts too much, people stretch sessions to 12 hours or secretly create un-MFA'd keys.
+3. **Daily Workflow Friction Forces Engineers to Bypass Security:** With `AssumeRole + MFA`, a 1-hour CLI session re-prompts for a 6-digit TOTP code roughly every ~45 minutes. Worse, tools like **Terraform** do not natively share `~/.aws/cli/cache/`, forcing engineers to wrap every command with `aws configure export-credentials` or `aws-vault`. When security hurts too much, people stretch sessions to 12 hours or secretly create un-MFA'd keys.
 
 **IAM Identity Center (SSO)** solves all three: zero static `AKIA...` keys on disk, centralized onboarding/offboarding across every account, and one smooth browser login shared cleanly by both the AWS CLI and Terraform.
 
@@ -128,7 +128,7 @@ Upgrading to SSO eliminates static keys, **not** the rest of your IAM security a
 | Risk / Operational Pain Point | Hardened Legacy (`IAM User + AssumeRole + MFA`) | IAM Identity Center (SSO) |
 | --- | --- | --- |
 | **Long-lived `AKIA...` keys on laptops & compliance rotation** | Still exists; requires rotation & audit tracking | **Eliminated** (short-lived `ASIA...` tokens only) |
-| **Multi-account onboarding/offboarding & CLI/Terraform UX** | Painful at scale; frequent 6-digit MFA prompts | **Solved** (centralized portal + seamless CLI/Terraform cache) |
+| **Multi-account onboarding/offboarding & CLI/Terraform workflow** | Painful at scale; frequent 6-digit MFA prompts | **Solved** (centralized portal + seamless CLI/Terraform cache) |
 | **Stolen in-flight `ASIA...` cache (compromised laptop)** | Removing user from group doesn't kill active tokens; requires session revocation | **Same risk** — removing SSO assignment blocks future logins/refreshes, not already-minted `ASIA...` tokens until expiry or revocation |
 | **Human mistakes / blast radius after login (`rm` / delete DB)** | Controlled via least-privilege Roles + Guardrails | **Same risk** — still requires least-privilege Permission Sets + SCP / RCP guardrails |
 
@@ -342,6 +342,6 @@ When you finish testing in a sandbox:
 2. **When to use which:**
    * **Single-account small team (under 5–10 people) or break-glass recovery:** Zero-privilege IAM User + `AssumeRole` + MFA Trust Policy is a rock-solid security ceiling.
    * **Multi-account organizations, growing teams, or compliance environments:** Move straight to **IAM Identity Center (SSO)**.
-3. **Know the boundaries:** SSO eliminates static keys and fixes multi-account UX, but it does **not** replace least-privilege Permission Sets, session revocation awareness, or Organizations SCP/RCP guardrails—and never apply `aws:MultiFactorAuthPresent` conditions to SSO roles.
+3. **Know the boundaries:** SSO eliminates static keys and fixes multi-account daily workflow, but it does **not** replace least-privilege Permission Sets, session revocation awareness, or Organizations SCP/RCP guardrails—and never apply `aws:MultiFactorAuthPresent` conditions to SSO roles.
 
 **Human Access Complete!** We have now eliminated long-lived static `AKIA...` keys for **humans**. But SSO only handles people—what about **machines, CI/CD pipelines, and compute workloads**? In **EP06**, we finish off the last static keys in AWS with **GitHub Actions OIDC, EC2 IMDSv2, and EKS Pod Identity**.
