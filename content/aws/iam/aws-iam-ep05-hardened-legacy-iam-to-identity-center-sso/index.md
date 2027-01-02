@@ -147,26 +147,167 @@ All 4 labs below use an **AWS Organizations** setup with a **Management Account 
 
 ---
 
-### Lab 1: Enable IAM Identity Center & Complete the 3-Way Binding (Console)
+### Lab 1: Complete the 3-Way Binding via AWS CLI
 
-Initial Identity Center setup is fastest and clearest in the AWS Console (logged into the **Management Account `111122223333`**):
+Once IAM Identity Center is enabled in your home Region (e.g., `us-east-1`) with Portal MFA enforced (**Settings → Authentication → Multi-factor authentication → Every time they sign in**), you can create the user, group, Permission Sets, and member-account assignments entirely via the AWS CLI from your **Management Account (`111122223333`)**.
 
-1. **Enable IAM Identity Center:**
-   * Switch to your chosen home Region (e.g., `us-east-1`), open **IAM Identity Center**, and click **Enable** (with AWS Organizations).
-   * Note your **AWS access portal URL** (e.g., `https://d-xxxxxxxxxx.awsapps.com/start`) from the Dashboard.
-2. **Enforce Portal MFA:**
-   * Go to **Settings → Authentication → Multi-factor authentication → Configure**.
-   * Set **Prompt users for MFA** to **Every time they sign in (always-on)** and allow **Authenticator apps** and/or **Security keys and built-in authenticators (Passkeys)**.
-3. **Create a User and a Group:**
-   * **Users → Add user:** Create `alice` (`alice@example.com`), verify the invitation email, set a password, and register MFA during first sign-in.
-   * **Groups → Create group:** Create `DevTeam` and add `alice` to `DevTeam`.
-4. **Create Two Permission Sets:**
-   * **Permission sets → Create permission set → Predefined permission set:**
-     * Create `ReadOnlyAccess` (session duration: 1–4 hours).
-     * Create `AdministratorAccess` (session duration: 1 hour).
-5. **Bind Group + Permission Sets + Member Account:**
-   * Go to **AWS accounts**, select your Member Account (`222233334444`), and click **Assign users or groups**.
-   * Select the **`DevTeam`** group → select **both** `ReadOnlyAccess` and `AdministratorAccess` → click **Submit**.
+> **One AWS CLI Limitation to Know Up Front:**
+> `aws identitystore create-user` creates the user successfully, but AWS does **not** expose a CLI/API to set the initial password or send the invitation email. After creating a new user via CLI, either click **Reset password** once in the Console to activate it, or skip `create-user` and reuse an existing activated SSO user ID via `aws identitystore list-users`.
+
+#### 1.0 Set Variables & Look Up Your Identity Center Instance
+
+```bash
+MGMT_PROFILE="mgmt-admin"          # Admin profile for Management Account 111122223333
+SSO_REGION="us-east-1"             # Home Region where IAM Identity Center is enabled
+MEMBER_ACCOUNT_ID="222233334444"   # Target Member Account ID
+
+# Automatically fetch InstanceArn and IdentityStoreId
+read -r INSTANCE_ARN IDENTITY_STORE_ID <<< "$(aws sso-admin list-instances \
+  --region "${SSO_REGION}" \
+  --profile "${MGMT_PROFILE}" \
+  --query 'Instances[0].[InstanceArn,IdentityStoreId]' \
+  --output text)"
+
+echo "INSTANCE_ARN=${INSTANCE_ARN}"
+echo "IDENTITY_STORE_ID=${IDENTITY_STORE_ID}"
+```
+
+*Verify:* The terminal prints an `arn:aws:sso:::instance/ssoins-...` ARN and a `d-...` Identity Store ID.
+
+#### 1.1 Create an SSO User (or Reuse an Existing One)
+
+```bash
+USER_ID=$(aws identitystore create-user \
+  --identity-store-id "${IDENTITY_STORE_ID}" \
+  --user-name "alice" \
+  --display-name "Alice Dev" \
+  --name '{"GivenName":"Alice","FamilyName":"Dev"}' \
+  --emails '[{"Value":"alice@example.com","Type":"work","Primary":true}]' \
+  --region "${SSO_REGION}" \
+  --profile "${MGMT_PROFILE}" \
+  --query 'UserId' \
+  --output text)
+
+echo "Created USER_ID=${USER_ID}"
+```
+
+*(To stay 100% in the terminal and reuse an already-activated user instead of resetting a password in the Console, list existing users and assign the desired ID to `USER_ID`:)*
+
+```bash
+aws identitystore list-users \
+  --identity-store-id "${IDENTITY_STORE_ID}" \
+  --region "${SSO_REGION}" \
+  --profile "${MGMT_PROFILE}" \
+  --query 'Users[*].[UserName,UserId]' \
+  --output table
+```
+
+#### 1.2 Create the `DevTeam` Group & Add the User
+
+```bash
+GROUP_ID=$(aws identitystore create-group \
+  --identity-store-id "${IDENTITY_STORE_ID}" \
+  --display-name "DevTeam" \
+  --description "EP05 SSO Lab Group" \
+  --region "${SSO_REGION}" \
+  --profile "${MGMT_PROFILE}" \
+  --query 'GroupId' \
+  --output text)
+
+aws identitystore create-group-membership \
+  --identity-store-id "${IDENTITY_STORE_ID}" \
+  --group-id "${GROUP_ID}" \
+  --member-id "{\"UserId\":\"${USER_ID}\"}" \
+  --region "${SSO_REGION}" \
+  --profile "${MGMT_PROFILE}"
+
+echo "GROUP_ID=${GROUP_ID}"
+```
+
+#### 1.3 Create Two Permission Sets & Attach Managed Policies
+
+We name them `Ep05ReadOnly` and `Ep05Admin` to avoid colliding with any existing `AdministratorAccess` Permission Set in your organization:
+
+```bash
+# 1) Create Ep05ReadOnly (4-hour session: PT4H) and attach ReadOnlyAccess
+PS_RO_ARN=$(aws sso-admin create-permission-set \
+  --instance-arn "${INSTANCE_ARN}" \
+  --name "Ep05ReadOnly" \
+  --description "EP05 Read-only access" \
+  --session-duration "PT4H" \
+  --region "${SSO_REGION}" \
+  --profile "${MGMT_PROFILE}" \
+  --query 'PermissionSet.PermissionSetArn' \
+  --output text)
+
+aws sso-admin attach-managed-policy-to-permission-set \
+  --instance-arn "${INSTANCE_ARN}" \
+  --permission-set-arn "${PS_RO_ARN}" \
+  --managed-policy-arn "arn:aws:iam::aws:policy/ReadOnlyAccess" \
+  --region "${SSO_REGION}" \
+  --profile "${MGMT_PROFILE}"
+
+# 2) Create Ep05Admin (4-hour session: PT4H) and attach AdministratorAccess
+PS_ADMIN_ARN=$(aws sso-admin create-permission-set \
+  --instance-arn "${INSTANCE_ARN}" \
+  --name "Ep05Admin" \
+  --description "EP05 Admin access" \
+  --session-duration "PT4H" \
+  --region "${SSO_REGION}" \
+  --profile "${MGMT_PROFILE}" \
+  --query 'PermissionSet.PermissionSetArn' \
+  --output text)
+
+aws sso-admin attach-managed-policy-to-permission-set \
+  --instance-arn "${INSTANCE_ARN}" \
+  --permission-set-arn "${PS_ADMIN_ARN}" \
+  --managed-policy-arn "arn:aws:iam::aws:policy/AdministratorAccess" \
+  --region "${SSO_REGION}" \
+  --profile "${MGMT_PROFILE}"
+```
+
+#### 1.4 Complete the 3-Way Binding (`DevTeam` + Permission Sets + Member Account)
+
+Running `create-account-assignment` triggers AWS to automatically provision the corresponding `AWSReservedSSO_Ep05...` IAM Roles inside Member Account `222233334444`:
+
+```bash
+# Assign Ep05ReadOnly
+aws sso-admin create-account-assignment \
+  --instance-arn "${INSTANCE_ARN}" \
+  --target-id "${MEMBER_ACCOUNT_ID}" \
+  --target-type AWS_ACCOUNT \
+  --permission-set-arn "${PS_RO_ARN}" \
+  --principal-type GROUP \
+  --principal-id "${GROUP_ID}" \
+  --region "${SSO_REGION}" \
+  --profile "${MGMT_PROFILE}"
+
+# Assign Ep05Admin
+aws sso-admin create-account-assignment \
+  --instance-arn "${INSTANCE_ARN}" \
+  --target-id "${MEMBER_ACCOUNT_ID}" \
+  --target-type AWS_ACCOUNT \
+  --permission-set-arn "${PS_ADMIN_ARN}" \
+  --principal-type GROUP \
+  --principal-id "${GROUP_ID}" \
+  --region "${SSO_REGION}" \
+  --profile "${MGMT_PROFILE}"
+```
+
+#### 1.5 Verify the Assignment (~15 Seconds)
+
+```bash
+sleep 15
+
+aws sso-admin list-account-assignments \
+  --instance-arn "${INSTANCE_ARN}" \
+  --account-id "${MEMBER_ACCOUNT_ID}" \
+  --permission-set-arn "${PS_RO_ARN}" \
+  --region "${SSO_REGION}" \
+  --profile "${MGMT_PROFILE}"
+```
+
+*Verify:* The returned `AccountAssignments` array shows `PrincipalType: GROUP` with your `GROUP_ID`, confirming the backing IAM Role has been provisioned inside the member account.
 
 ---
 
@@ -187,7 +328,7 @@ Follow the interactive prompts:
 * **SSO region:** `us-east-1`
 * **SSO registration scopes:** `sso:account:access` *(press Enter for default)*
 * Your browser opens automatically → sign in as `alice` and complete **Portal MFA** → click **Allow**.
-* Back in the terminal, select Account **`222233334444`** → select Role **`ReadOnlyAccess`** → default region **`us-east-1`** → profile name **`sso-ro`**.
+* Back in the terminal, select Account **`222233334444`** → select Role **`Ep05ReadOnly`** → default region **`us-east-1`** → profile name **`sso-ro`**.
 
 #### 2.2 Add a Second Profile (`sso-admin`) Sharing the Same SSO Session
 
@@ -202,13 +343,13 @@ sso_registration_scopes = sso:account:access
 [profile sso-ro]
 sso_session = my-org
 sso_account_id = 222233334444
-sso_role_name = ReadOnlyAccess
+sso_role_name = Ep05ReadOnly
 region = us-east-1
 
 [profile sso-admin]
 sso_session = my-org
 sso_account_id = 222233334444
-sso_role_name = AdministratorAccess
+sso_role_name = Ep05Admin
 region = us-east-1
 ```
 
@@ -231,7 +372,7 @@ aws sts get-caller-identity --profile sso-admin
 {
     "UserId": "AROA1234567890EXAMPLE:alice",
     "Account": "222233334444",
-    "Arn": "arn:aws:sts::222233334444:assumed-role/AWSReservedSSO_AdministratorAccess_0123456789abcdef/alice"
+    "Arn": "arn:aws:sts::222233334444:assumed-role/AWSReservedSSO_Ep05Admin_0123456789abcdef/alice"
 }
 ```
 
@@ -256,10 +397,10 @@ aws iam list-roles \
   --output table
 ```
 
-Copy the exact `AWSReservedSSO_AdministratorAccess_...` role name from the output and inspect both halves of its anatomy:
+Copy the exact `AWSReservedSSO_Ep05Admin_...` role name from the output and inspect both halves of its anatomy:
 
 ```bash
-SSO_ADMIN_ROLE="<AWSReservedSSO_AdministratorAccess_0123456789abcdef>"
+SSO_ADMIN_ROLE="<AWSReservedSSO_Ep05Admin_0123456789abcdef>"
 
 # 2. Inspect its Trust Policy (Notice: sts:AssumeRoleWithSAML + sts:TagSession, NOT an IAM User!)
 aws iam get-role \
@@ -322,7 +463,7 @@ aws ec2 describe-instances --region eu-west-1 --profile sso-admin
 **Expected Output:**
 
 ```text
-An error occurred (UnauthorizedOperation) when calling the DescribeInstances operation: User: arn:aws:sts::222233334444:assumed-role/AWSReservedSSO_AdministratorAccess_0123456789abcdef/alice is not authorized to perform: ec2:DescribeInstances because no service control policy allows the ec2:DescribeInstances action
+An error occurred (UnauthorizedOperation) when calling the DescribeInstances operation: User: arn:aws:sts::222233334444:assumed-role/AWSReservedSSO_Ep05Admin_0123456789abcdef/alice is not authorized to perform: ec2:DescribeInstances because no service control policy allows the ec2:DescribeInstances action
 ```
 
 *(Or `...with an explicit deny in a service control policy` when using a Deny-based SCP like `DenyAllOutsideUSEast1` or `ProtectAuditAndOrganization`.)*
