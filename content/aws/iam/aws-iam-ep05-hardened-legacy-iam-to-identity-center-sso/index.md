@@ -315,7 +315,26 @@ aws sso-admin list-account-assignments \
 
 Now wire your local AWS CLI v2 to IAM Identity Center using the modern `sso-session` workflow.
 
-#### 2.1 Configure Your First SSO Profile (`sso-ro`)
+#### 2.1 Get Your Exact `sso_start_url` & Configure Your First SSO Profile (`sso-ro`)
+
+Before running `aws configure sso`, grab your **AWS access portal URL** (`sso_start_url`):
+
+* **Via CLI (works when using the default `d-xxxxxxxxxx` URL):**
+
+```bash
+aws sso-admin list-instances \
+  --region "${SSO_REGION}" \
+  --profile "${MGMT_PROFILE}" \
+  --query 'Instances[0].IdentityStoreId' \
+  --output text | awk '{print "https://" $1 ".awsapps.com/start"}'
+```
+
+*Expected output (default organization instance):* `https://d-xxxxxxxxxx.awsapps.com/start`
+
+> **Tip (Custom Subdomain or Non-`d-` ID):**
+> There is no public AWS CLI command that returns a customized `awsapps.com` portal alias directly. If you set a custom subdomain—or if `IdentityStoreId` returns a UUID instead of `d-xxxxxxxxxx`—copy the exact **AWS access portal URL** from the Console: **IAM Identity Center → Dashboard → Settings summary**.
+
+Now configure your first SSO profile:
 
 ```bash
 aws configure sso
