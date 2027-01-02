@@ -67,6 +67,11 @@ So why do modern teams—and even growing single-account teams—still move to *
 
 Not because a perfectly hardened `AssumeRole + MFA` setup is "broken," but because of **three operational realities that eventually break human discipline**:
 
+> **Wait—why do companies use multiple AWS accounts in the first place?**  
+> Two main reasons:
+> 1. **Isolate permissions & limit blast radius:** Keeping Dev, Staging, and Prod in separate accounts ensures a mistake or breach in Dev can never touch Prod.
+> 2. **Avoid hitting per-account API rate limits & quotas:** Many AWS service quotas and API rate limits are enforced per account, so splitting workloads prevents a bug in Dev from throttling Prod.
+
 1. **Human Error at Scale:** Keeping 2 users in 1 account 100% locked down is easy. Managing 50 engineers across 20 accounts by hand guarantees someone eventually forgets to strip a direct policy, leaves a bypass in an S3 bucket policy, or forgets to enforce MFA on a newly created role.
 2. **Compliance Overhead of Long-Lived Keys:** Even if an `AKIA...` key can only call `sts:AssumeRole`, security audits (SOC 2, ISO 27001) and tools like AWS Security Hub still flag long-lived static Access Keys and force your team to rotate them on a schedule.
 3. **Daily Workflow Friction Forces Engineers to Bypass Security:** With `AssumeRole + MFA`, a 1-hour CLI session re-prompts for a 6-digit TOTP code roughly every ~45 minutes. Worse, tools like **Terraform** do not natively share `~/.aws/cli/cache/`, forcing engineers to wrap every command with `aws configure export-credentials` or `aws-vault`. When security hurts too much, people stretch sessions to 12 hours or secretly create un-MFA'd keys.
